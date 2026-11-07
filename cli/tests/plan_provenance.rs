@@ -305,3 +305,60 @@ fn pinned_git_symlink_blob_cannot_be_laundered_as_regular_ir() {
             "committed Git symlink blob was laundered into a regular IR file");
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn oversized_committed_source_is_rejected_before_blob_allocation() {
+    let s = Sandbox::new();
+    let source = s.root.join("apps/counter/main.atto");
+    fs::write(&source, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    s.write(&bound_v2(&s));
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("pinned Git blob exceeds plan byte budget"));
+}
+
+#[test]
+fn oversized_mutated_worktree_source_is_rejected_without_output() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    fs::write(s.root.join("apps/counter/main.atto"),
+              vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("worktree file exceeds plan byte budget"));
+}
+
+#[test]
+fn nested_source_directories_are_bounded_before_recursion() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    let mut current = s.root.join("apps/counter");
+    for _ in 0..66 {
+        current = current.join("nest");
+        fs::create_dir(&current).unwrap();
+    }
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("directory nesting exceeds source limit"));
+}
+
+#[test]
+fn excessive_source_file_count_is_rejected_during_discovery() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    let root = s.root.join("apps/counter");
+    for index in 0..1024 {
+        fs::write(root.join(format!("extra_{index}.atto")), b"").unwrap();
+    }
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("source count exceeds limit"));
+}
