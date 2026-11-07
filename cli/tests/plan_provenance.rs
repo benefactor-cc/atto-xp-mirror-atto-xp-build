@@ -34,8 +34,17 @@ impl Sandbox {
             "commit","--allow-empty","-qm","create repo"]).status().unwrap().success());
         Self { root }
     }
+    fn commit_artifacts(&self) {
+        assert!(Command::new("git").current_dir(&self.root)
+            .args(["add","apps/counter/main.atto","guest/counter.ll",
+                   "guest/counter.provenance.json"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&self.root).args(["-c",
+            "user.name=AttoXP Test","-c","user.email=test@atto-xp.invalid",
+            "commit","--allow-empty","-qm","pin fixture bytes"]).status().unwrap().success());
+    }
     fn write(&self, contents: &str) {
         fs::write(self.root.join("guest/counter.provenance.json"), contents).unwrap();
+        self.commit_artifacts();
     }
     fn plan(&self) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_axp"))
@@ -186,6 +195,39 @@ fn symlinked_guest_directory_is_denied_before_artifact_use() {
     let alternate=s.root.join("relocated_guest");
     fs::rename(&guest, &alternate).unwrap();
     symlink(&alternate, &guest).unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+
+#[test]
+fn untracked_atto_source_cannot_be_covered_by_old_git_tree() {
+    let s=Sandbox::new();
+    s.write(&bound_v2(&s));
+    fs::write(s.root.join("apps/counter/hidden.atto"), "pub fnc hidden(): int { return 1; }\n").unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn uncommitted_provenance_identity_change_cannot_claim_old_head() {
+    let s=Sandbox::new();
+    s.write(&bound_v2(&s));
+    let manifest=s.root.join("guest/counter.provenance.json");
+    let original=fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, original.replace(C40, "dddddddddddddddddddddddddddddddddddddddd")).unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn committed_file_deleted_from_worktree_cannot_be_ignored() {
+    let s=Sandbox::new();
+    s.write(&bound_v2(&s));
+    fs::remove_file(s.root.join("apps/counter/main.atto")).unwrap();
     let result=s.plan();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
