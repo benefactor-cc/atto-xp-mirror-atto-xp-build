@@ -541,6 +541,16 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
 /// these bytes, never reopen the worktree path after verification.
 fn pinned_worktree_bytes(repo: &Path, path: &Path, pinned_head: &str) -> Res<Vec<u8>> {
     let rel = verified_git_path(repo, path)?;
+    // Reject symlink blobs in the pinned Git tree, even if the working copy
+    // was replaced with a regular file containing identical link text.
+    let tree_entry = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("ls-tree").arg(pinned_head).arg("--").arg(&rel))?;
+    let (header, listed) = tree_entry.trim_end_matches('\n')
+        .split_once('\t').ok_or("missing or malformed Git tree entry")?;
+    if listed != rel ||
+       !(header.starts_with("100644 blob ") || header.starts_with("100755 blob ")) {
+        return Err(format!("Git HEAD path is not an ordinary blob: {rel}"));
+    }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
         return Err(format!("not an ordinary worktree file: {rel}"));
