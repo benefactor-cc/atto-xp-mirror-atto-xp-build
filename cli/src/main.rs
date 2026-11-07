@@ -137,22 +137,42 @@ fn gen_strings(input: &Path, output: &Path) -> Res {
     write(output, strings::generate(&entries).as_bytes())
 }
 
+/// Fail closed before unbounded recursive filesystem discovery can
+/// exhaust the CLI stack or allocate an arbitrarily large source manifest.
+const MAX_SOURCE_DISCOVERY_ENTRIES: usize = 4096;
+const MAX_SOURCE_DIRECTORY_DEPTH: usize = 64;
+
 /// Every `.atto` the guest could have been built from, sorted for a stable digest.
 fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
-            return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, visited: &mut usize) -> Res {
+        if depth > MAX_SOURCE_DIRECTORY_DEPTH {
+            return Err("AttoLang directory nesting exceeds source limit".into());
         }
-        if kind.is_dir() {
-            atto_files(&path, out)?;
-        } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
-            out.push(path);
+        let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            *visited += 1;
+            if *visited > MAX_SOURCE_DISCOVERY_ENTRIES {
+                return Err("AttoLang source discovery exceeds entry limit".into());
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_symlink() {
+                return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+            }
+            if kind.is_dir() {
+                visit(&path, out, depth + 1, visited)?;
+            } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
+                if out.len() >= PLAN_MAX_SOURCE_FILES {
+                    return Err("AttoLang source count exceeds limit".into());
+                }
+                out.push(path);
+            }
         }
+        Ok(())
     }
+    let mut visited = 0;
+    visit(dir, out, 0, &mut visited)?;
     out.sort();
     Ok(())
 }
