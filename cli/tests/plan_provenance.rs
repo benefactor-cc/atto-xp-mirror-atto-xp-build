@@ -266,7 +266,7 @@ fn concurrent_worktree_mutations_never_emit_forged_plan() {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(stdout.contains(&format!(
-                "\\"fixtureSha256\\":\\"{trusted_source_digest}\\""
+                r#""fixtureSha256":"{trusted_source_digest}""#
             )), "non-HEAD source bytes were promoted: {stdout}");
         } else {
             assert!(output.stdout.is_empty(), "failure emitted partial plan JSON");
