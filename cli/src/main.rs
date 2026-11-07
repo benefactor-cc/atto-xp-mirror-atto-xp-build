@@ -546,6 +546,10 @@ fn plan(opts: &Opts) -> Res {
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
+    let guest_meta = fs::symlink_metadata(&guest_dir).map_err(|e| e.to_string())?;
+    if !guest_meta.file_type().is_dir() {
+        return Err("guest artifact directory is not an ordinary directory".into());
+    }
     let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
     let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
