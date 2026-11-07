@@ -536,10 +536,10 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     }
     Ok(rel)
 }
-fn require_head_blob(repo: &Path, path: &Path) -> Res {
+fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
     let rel = verified_git_path(repo, path)?;
     let expected = capture(Command::new("git").arg("-C").arg(repo)
-        .arg("rev-parse").arg(format!("HEAD:{rel}")))?;
+         .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
     let actual = capture(Command::new("git").arg("-C").arg(repo)
         .arg("hash-object").arg("--").arg(path))?;
     if expected.trim() != actual.trim() {
@@ -566,7 +566,12 @@ fn plan(opts: &Opts) -> Res {
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
     let repo = app.parent().and_then(Path::parent).ok_or("cannot find the app's repo")?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
-    let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
+    if commit.len() != 40 || !commit.bytes().all(|b|
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("noncanonical Git SHA-1 source commit".into());
+    }
+    let tree = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("rev-parse").arg(format!("{commit}^{{tree}}")))?;
     let guest_dir = repo.join("guest");
     let guest_meta = fs::symlink_metadata(&guest_dir).map_err(|e| e.to_string())?;
     if !guest_meta.file_type().is_dir() {
@@ -582,7 +587,8 @@ fn plan(opts: &Opts) -> Res {
     atto_files(&app, &mut sources)?;
     let app_rel = verified_git_path(repo, &app)?;
     let tree_list = capture(Command::new("git").arg("-C").arg(repo)
-        .args(["ls-tree", "-r", "--name-only", "HEAD", "--"]).arg(&app_rel))?;
+        .args(["ls-tree", "-r", "--name-only"]).arg(&commit)
+        .arg("--").arg(&app_rel))?;
     let tracked_sources: HashSet<String> = tree_list.lines()
         .filter(|path| path.ends_with(".atto")).map(str::to_string).collect();
     let actual_sources: HashSet<String> = sources.iter()
@@ -591,15 +597,15 @@ fn plan(opts: &Opts) -> Res {
     if tracked_sources != actual_sources || actual_sources.is_empty() {
         return Err("local AttoLang source-set differs from claimed Git tree".into());
     }
-    for source in &sources { require_head_blob(repo, source)?; }
+    for source in &sources { require_head_blob(repo, source, &commit)?; }
     let current_source_hash = source_manifest::digest_files(&app, &sources)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
     }
-    require_head_blob(repo, &provenance_path)?;
-    require_head_blob(repo, &ir_path)?;
+    require_head_blob(repo, &provenance_path, &commit)?;
+    require_head_blob(repo, &ir_path, &commit)?;
     let current_ir_hash = sha256::hex(&read(&ir_path)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
