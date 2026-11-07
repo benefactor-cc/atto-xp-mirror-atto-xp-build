@@ -1,5 +1,7 @@
 //! Black-box `axp plan` regression: stale/forged provenance must never produce
 //! a seemingly authenticated build plan. Local test Git repos have no real compiler.
+#[path = "../src/sha256.rs"]
+mod sha256;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -120,4 +122,56 @@ fn oversized_provenance_is_rejected_without_partial_output() {
     let s = Sandbox::new();
     let oversized = format!("{}{}", canonical_v2(), "x".repeat(4096));
     assert_denied(&s, &oversized);
+}
+
+fn digest_local_test_source(s: &Sandbox) -> String {
+    // Independent literal implementation of the v2 framing contract for the
+    // single main.atto file. This is not a compiler provenance signature.
+    let bytes=fs::read(s.root.join("apps/counter/main.atto")).unwrap();
+    let name=b"main.atto";
+    let mut framed=b"atto-xp-source-set-v2\\0".to_vec();
+    framed.extend_from_slice(&1u64.to_le_bytes());
+    framed.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    framed.extend_from_slice(name);
+    framed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    framed.extend_from_slice(&bytes);
+    sha256::hex(&framed)
+}
+fn bound_v2(s: &Sandbox) -> String {
+    let source=digest_local_test_source(s);
+    let ir=sha256::hex(&fs::read(s.root.join("guest/counter.ll")).unwrap());
+    canonical_v2()
+        .replace(&format!("\"sourceSha256\": \"{H64}\""),
+                 &format!("\"sourceSha256\": \"{source}\""))
+        .replace(&format!("\"irSha256\": \"{H64}\""),
+                 &format!("\"irSha256\": \"{ir}\""))
+}
+
+#[test]
+fn local_v2_digest_binding_accepts_then_detects_source_tamper() {
+    let s=Sandbox::new();
+    let trusted_local_bytes=bound_v2(&s);
+    s.write(&trusted_local_bytes);
+    let output=s.plan();
+    assert!(output.status.success(), "plan failed on local bound bytes: {}",
+            String::from_utf8_lossy(&output.stderr));
+    let stdout=String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("attolang.atto-xp.build-plan/1"));
+    assert!(stdout.contains(&digest_local_test_source(&s)));
+    assert!(!stdout.contains("guest-provenance/1"));
+    fs::write(s.root.join("apps/counter/main.atto"), "pub fnc x(): int { return 1; }\\n").unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+fn local_v2_digest_binding_detects_ir_tamper() {
+    let s=Sandbox::new();
+    s.write(&bound_v2(&s));
+    fs::write(s.root.join("guest/counter.ll"),
+              "define i64 @axp_guest_init() { ret i64 1 }\\n").unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
 }
