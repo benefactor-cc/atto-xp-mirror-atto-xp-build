@@ -39,6 +39,8 @@ The committed counter/navigation fixtures in `atto-xp-examples` are still
   nested directory levels before hashing. Both file metadata and opened
   descriptors are checked, with reads limited to the declared byte budget.
   The manifest hasher sorts borrowed entries without cloning source buffers.
+  On Linux, a final-component file open also uses `O_NOFOLLOW | O_NONBLOCK`
+  to reject symlink/FIFO substitution after metadata inspection.
   These checks bound resources, but **do not** prove race-free path resolution
   when an adversary can rename parent directories or swap symlinks during
   worktree reads, particularly on non-Linux hosts. For such threat models,
