@@ -1,7 +1,7 @@
 //! Black-box `axp plan` regression: stale/forged provenance must never produce
 //! a seemingly authenticated build plan. Local test Git repos have no real compiler.
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,4 +90,34 @@ fn missing_ir_must_never_emit_unverified_plan() {
     let output=s.plan();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_manifest_and_ir_are_denied() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::new();
+    let provenance = s.root.join("guest/counter.provenance.json");
+    let external = s.root.join("forged.json");
+    fs::write(&external, canonical_v2()).unwrap();
+    symlink(&external, &provenance).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    fs::remove_file(&provenance).unwrap();
+    s.write(&canonical_v2());
+    let ir = s.root.join("guest/counter.ll");
+    fs::remove_file(&ir).unwrap();
+    symlink(&external, &ir).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn oversized_provenance_is_rejected_without_partial_output() {
+    let s = Sandbox::new();
+    let oversized = format!("{}{}", canonical_v2(), "x".repeat(4096));
+    assert_denied(&s, &oversized);
 }
