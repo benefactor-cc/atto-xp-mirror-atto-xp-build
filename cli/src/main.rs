@@ -9,6 +9,7 @@ mod provenance_policy;
 use std::collections::HashSet;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -536,10 +537,18 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     }
     Ok(rel)
 }
-/// Return exactly one captured byte snapshot after comparing it to the
+const PLAN_MAX_SOURCE_FILES: usize = 1024;
+const PLAN_MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const PLAN_MAX_SOURCE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const PLAN_MAX_PROVENANCE_BYTES: u64 = 4096;
+const PLAN_MAX_IR_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Return exactly one bounded byte snapshot after comparing it to the
 /// immutable Git object for the pinned HEAD. Callers MUST hash/parse only
 /// these bytes, never reopen the worktree path after verification.
-fn pinned_worktree_bytes(repo: &Path, path: &Path, pinned_head: &str) -> Res<Vec<u8>> {
+fn pinned_worktree_bytes(
+    repo: &Path, path: &Path, pinned_head: &str, max_bytes: u64
+) -> Res<Vec<u8>> {
     let rel = verified_git_path(repo, path)?;
     // Reject symlink blobs in the pinned Git tree, even if the working copy
     // was replaced with a regular file containing identical link text.
@@ -551,12 +560,37 @@ fn pinned_worktree_bytes(repo: &Path, path: &Path, pinned_head: &str) -> Res<Vec
        !(header.starts_with("100644 blob ") || header.starts_with("100755 blob ")) {
         return Err(format!("Git HEAD path is not an ordinary blob: {rel}"));
     }
+    // Check the immutable blob size BEFORE loading it into memory. An
+    // attacker-controlled tracked file must never cause unbounded allocation.
+    let object_size = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("cat-file").arg("-s").arg(format!("{pinned_head}:{rel}")))?;
+    let expected_size: u64 = object_size.trim().parse()
+        .map_err(|_| format!("invalid Git object size: {rel}"))?;
+    if expected_size > max_bytes {
+        return Err(format!("pinned Git blob exceeds plan byte budget: {rel}"));
+    }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
         return Err(format!("not an ordinary worktree file: {rel}"));
     }
+    if meta.len() > max_bytes {
+        return Err(format!("worktree file exceeds plan byte budget: {rel}"));
+    }
+    // Bound even a concurrent file expansion after metadata inspection.
+    // Verify the OPEN descriptor is a regular file before reading its bytes.
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("opened path is not a regular file: {rel}"));
+    }
+    let mut snapshot = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut snapshot)
+        .map_err(|e| format!("failed bounded read {rel}: {e}"))?;
+    if snapshot.len() as u64 != expected_size {
+        return Err(format!("worktree file length differs from Git HEAD: {rel}"));
+    }
     // Git blob data is binary. Do not use lossy UTF-8 conversion or the
-    // process exit status alone as the byte comparison.
+    // process exit status alone as the byte comparison. The immutable Git
+    // blob has already been checked against the declared byte budget.
     let object = Command::new("git").arg("-C").arg(repo)
         .arg("cat-file").arg("blob").arg(format!("{pinned_head}:{rel}"))
         .output().map_err(|e| e.to_string())?;
@@ -564,9 +598,8 @@ fn pinned_worktree_bytes(repo: &Path, path: &Path, pinned_head: &str) -> Res<Vec
         return Err(format!("missing Git HEAD blob {rel}: {}",
             String::from_utf8_lossy(&object.stderr).trim()));
     }
-    let snapshot = fs::read(path).map_err(|e| e.to_string())?;
     if snapshot != object.stdout {
-        return Err(format!("working file differs from Git HEAD blob: {rel}"));
+        return Err(format!("worktree file differs from Git HEAD blob: {rel}"));
     }
     Ok(snapshot)
 }
@@ -606,10 +639,13 @@ fn plan(opts: &Opts) -> Res {
         return Err("non-regular or oversized provenance file".into());
     }
     let provenance = String::from_utf8(
-        pinned_worktree_bytes(repo, &provenance_path, &commit)?)
+        pinned_worktree_bytes(repo, &provenance_path, &commit, PLAN_MAX_PROVENANCE_BYTES)?)
         .map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
+    if sources.len() > PLAN_MAX_SOURCE_FILES {
+        return Err("too many AttoLang sources in build plan".into());
+    }
     let app_rel = verified_git_path(repo, &app)?;
     let tree_list = capture(Command::new("git").arg("-C").arg(repo)
         .args(["ls-tree", "-r", "--name-only"]).arg(&commit)
@@ -623,10 +659,14 @@ fn plan(opts: &Opts) -> Res {
         return Err("local AttoLang source-set differs from claimed Git tree".into());
     }
     let mut pinned_sources = Vec::new();
+    let mut remaining = PLAN_MAX_SOURCE_TOTAL_BYTES;
     for source in &sources {
         let rel = source.strip_prefix(&app).map_err(|e| e.to_string())?;
         let rel = rel.to_str().ok_or("non-UTF8 source path")?.replace('\\', "/");
-        pinned_sources.push((rel, pinned_worktree_bytes(repo, source, &commit)?));
+        let bytes = pinned_worktree_bytes(
+            repo, source, &commit, PLAN_MAX_SOURCE_BYTES.min(remaining))?;
+        remaining -= bytes.len() as u64;
+        pinned_sources.push((rel, bytes));
     }
     let current_source_hash = source_manifest::digest_entries(&pinned_sources)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
@@ -634,8 +674,8 @@ fn plan(opts: &Opts) -> Res {
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
     }
-    let current_ir_hash =
-        sha256::hex(&pinned_worktree_bytes(repo, &ir_path, &commit)?);
+    let current_ir_hash = sha256::hex(
+        &pinned_worktree_bytes(repo, &ir_path, &commit, PLAN_MAX_IR_BYTES)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
     // the claimed compiler binary/source commit or certify guest execution.
