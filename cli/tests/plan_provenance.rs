@@ -129,7 +129,7 @@ fn digest_local_test_source(s: &Sandbox) -> String {
     // single main.atto file. This is not a compiler provenance signature.
     let bytes=fs::read(s.root.join("apps/counter/main.atto")).unwrap();
     let name=b"main.atto";
-    let mut framed=b"atto-xp-source-set-v2\\0".to_vec();
+    let mut framed=b"atto-xp-source-set-v2\0".to_vec();
     framed.extend_from_slice(&1u64.to_le_bytes());
     framed.extend_from_slice(&(name.len() as u64).to_le_bytes());
     framed.extend_from_slice(name);
@@ -159,7 +159,7 @@ fn local_v2_digest_binding_accepts_then_detects_source_tamper() {
     assert!(stdout.contains("attolang.atto-xp.build-plan/1"));
     assert!(stdout.contains(&digest_local_test_source(&s)));
     assert!(!stdout.contains("guest-provenance/1"));
-    fs::write(s.root.join("apps/counter/main.atto"), "pub fnc x(): int { return 1; }\\n").unwrap();
+    fs::write(s.root.join("apps/counter/main.atto"), "pub fnc x(): int { return 1; }\n").unwrap();
     let result=s.plan();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
@@ -170,7 +170,7 @@ fn local_v2_digest_binding_detects_ir_tamper() {
     let s=Sandbox::new();
     s.write(&bound_v2(&s));
     fs::write(s.root.join("guest/counter.ll"),
-              "define i64 @axp_guest_init() { ret i64 1 }\\n").unwrap();
+              "define i64 @axp_guest_init() { ret i64 1 }\n").unwrap();
     let result=s.plan();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
