@@ -536,16 +536,29 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     }
     Ok(rel)
 }
-fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
+/// Return exactly one captured byte snapshot after comparing it to the
+/// immutable Git object for the pinned HEAD. Callers MUST hash/parse only
+/// these bytes, never reopen the worktree path after verification.
+fn pinned_worktree_bytes(repo: &Path, path: &Path, pinned_head: &str) -> Res<Vec<u8>> {
     let rel = verified_git_path(repo, path)?;
-    let expected = capture(Command::new("git").arg("-C").arg(repo)
-         .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
-    let actual = capture(Command::new("git").arg("-C").arg(repo)
-        .arg("hash-object").arg("--").arg(path))?;
-    if expected.trim() != actual.trim() {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("not an ordinary worktree file: {rel}"));
+    }
+    // Git blob data is binary. Do not use lossy UTF-8 conversion or the
+    // process exit status alone as the byte comparison.
+    let object = Command::new("git").arg("-C").arg(repo)
+        .arg("cat-file").arg("blob").arg(format!("{pinned_head}:{rel}"))
+        .output().map_err(|e| e.to_string())?;
+    if !object.status.success() {
+        return Err(format!("missing Git HEAD blob {rel}: {}",
+            String::from_utf8_lossy(&object.stderr).trim()));
+    }
+    let snapshot = fs::read(path).map_err(|e| e.to_string())?;
+    if snapshot != object.stdout {
         return Err(format!("working file differs from Git HEAD blob: {rel}"));
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 fn plan(opts: &Opts) -> Res {
@@ -582,7 +595,9 @@ fn plan(opts: &Opts) -> Res {
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
     }
-    let provenance = read_text(&provenance_path)?;
+    let provenance = String::from_utf8(
+        pinned_worktree_bytes(repo, &provenance_path, &commit)?)
+        .map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
     let app_rel = verified_git_path(repo, &app)?;
@@ -597,16 +612,20 @@ fn plan(opts: &Opts) -> Res {
     if tracked_sources != actual_sources || actual_sources.is_empty() {
         return Err("local AttoLang source-set differs from claimed Git tree".into());
     }
-    for source in &sources { require_head_blob(repo, source, &commit)?; }
-    let current_source_hash = source_manifest::digest_files(&app, &sources)?;
+    let mut pinned_sources = Vec::new();
+    for source in &sources {
+        let rel = source.strip_prefix(&app).map_err(|e| e.to_string())?;
+        let rel = rel.to_str().ok_or("non-UTF8 source path")?.replace('\\', "/");
+        pinned_sources.push((rel, pinned_worktree_bytes(repo, source, &commit)?));
+    }
+    let current_source_hash = source_manifest::digest_entries(&pinned_sources)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
     }
-    require_head_blob(repo, &provenance_path, &commit)?;
-    require_head_blob(repo, &ir_path, &commit)?;
-    let current_ir_hash = sha256::hex(&read(&ir_path)?);
+    let current_ir_hash =
+        sha256::hex(&pinned_worktree_bytes(repo, &ir_path, &commit)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
     // the claimed compiler binary/source commit or certify guest execution.
