@@ -598,7 +598,19 @@ fn pinned_worktree_bytes(
     }
     // Bound even a concurrent file expansion after metadata inspection.
     // Verify the OPEN descriptor is a regular file before reading its bytes.
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW prevents a final-component symlink swap after lstat;
+        // O_NONBLOCK prevents a swapped-in FIFO from hanging at open().
+        // Linux constants are stable across supported Linux architectures.
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("opened path is not a regular file: {rel}"));
     }
