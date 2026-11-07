@@ -232,3 +232,49 @@ fn committed_file_deleted_from_worktree_cannot_be_ignored() {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn concurrent_worktree_mutations_never_emit_forged_plan() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::thread;
+
+    let s = Sandbox::new();
+    let trusted_provenance = bound_v2(&s);
+    s.write(&trusted_provenance);
+    let trusted_source_digest = digest_local_test_source(&s);
+    let source = s.root.join("apps/counter/main.atto");
+    let ir = s.root.join("guest/counter.ll");
+    let original_source = fs::read(&source).unwrap();
+    let original_ir = fs::read(&ir).unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let thread_running = Arc::clone(&running);
+    let swapper = thread::spawn(move || {
+        while thread_running.load(Ordering::Relaxed) {
+            fs::write(&source, b"pub fnc forged(): int { return 999; }\n").unwrap();
+            fs::write(&ir, b"define i64 @axp_guest_init() { ret i64 999 }\n").unwrap();
+            thread::yield_now();
+            fs::write(&source, &original_source).unwrap();
+            fs::write(&ir, &original_ir).unwrap();
+        }
+        fs::write(&source, &original_source).unwrap();
+        fs::write(&ir, &original_ir).unwrap();
+    });
+    // A passing plan can only contain the immutable Git-verified source
+    // digest. A partial or inconsistent read must fail without JSON output.
+    for _ in 0..32 {
+        let output = s.plan();
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(&format!(
+                "\\"fixtureSha256\\":\\"{trusted_source_digest}\\""
+            )), "non-HEAD source bytes were promoted: {stdout}");
+        } else {
+            assert!(output.stdout.is_empty(), "failure emitted partial plan JSON");
+        }
+    }
+    running.store(false, Ordering::Relaxed);
+    swapper.join().unwrap();
+    let restored = s.plan();
+    assert!(restored.status.success(), "restored HEAD bytes should pass: {}",
+            String::from_utf8_lossy(&restored.stderr));
+}
