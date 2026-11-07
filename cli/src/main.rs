@@ -546,11 +546,21 @@ fn plan(opts: &Opts) -> Res {
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
-    let provenance = read_text(&guest_dir.join(format!("{name}.provenance.json")))?;
+    let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
+    let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
+    if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
+        return Err("non-regular or oversized provenance file".into());
+    }
+    let provenance = read_text(&provenance_path)?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
     let current_source_hash = source_manifest::digest_files(&app, &sources)?;
-    let current_ir_hash = sha256::hex(&read(&guest_dir.join(format!("{name}.ll")))?);
+    let ir_path = guest_dir.join(format!("{name}.ll"));
+    let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
+    if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
+        return Err("non-regular or oversized guest IR".into());
+    }
+    let current_ir_hash = sha256::hex(&read(&ir_path)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
     // the claimed compiler binary/source commit or certify guest execution.
