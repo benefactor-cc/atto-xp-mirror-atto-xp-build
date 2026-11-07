@@ -21,7 +21,7 @@ The committed counter/navigation fixtures in `atto-xp-examples` are still
 - Independently recalculate the v2 path-and-byte-bound source-set SHA-256
   from local `.atto` files, and the raw SHA-256 of the checked-in guest
   `guest/<app>.ll`; neither digest is trusted merely because it occurs in JSON.
-- Reject non-regular or symlinked provenance / IR files and oversized inputs
+- Reject symlinked guest directories, non-regular or symlinked provenance / IR files, and oversized inputs
   (4 KiB provenance, 64 MiB IR). These are size/type checks, not a claim of
   race-free file reads under a concurrently hostile local filesystem.
 - Do not emit partial JSON on validation failure. `axp plan` remains a
@@ -42,7 +42,9 @@ recompiling and checking the digest.** Coordinate with
 Tests: Rust module tests for accepted canonical shape, legacy versions,
 malformed/duplicate fields, app identity and local digest mismatches; CLI
 black-box tests for v1/forged records, duplicate fields, missing/symlinked
-IR or provenance and oversized files.
+IR, provenance or guest directories, oversized files, a valid local v2 plan,
+and one-byte local source / IR tampering. The positive plan case is deliberately
+non-promoting: its compiler identity is synthetic.
 
 **Evidence ceiling:** Tests currently require an admitted GitHub Actions
 runner with nonzero steps on this PR's exact head/tree. Until then,
