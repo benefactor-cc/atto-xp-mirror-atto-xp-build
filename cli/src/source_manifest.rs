@@ -7,8 +7,10 @@ use crate::sha256;
 
 pub fn digest_entries(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
     if entries.is_empty() { return Err("empty AttoLang source manifest".into()); }
-    let mut ordered = entries.to_vec();
-    ordered.sort_by(|(a,_),(b,_)| a.cmp(b));
+    // Sort borrowed entries; do not duplicate the complete source byte set
+    // into another Vec just to compute a deterministic manifest digest.
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_by(|left, right| left.0.cmp(&right.0));
     let mut payload = b"atto-xp-source-set-v2\0".to_vec();
     payload.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
     let mut prev: Option<&str> = None;
