@@ -175,3 +175,18 @@ fn local_v2_digest_binding_detects_ir_tamper() {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_guest_directory_is_denied_before_artifact_use() {
+    use std::os::unix::fs::symlink;
+    let s=Sandbox::new();
+    s.write(&bound_v2(&s));
+    let guest=s.root.join("guest");
+    let alternate=s.root.join("relocated_guest");
+    fs::rename(&guest, &alternate).unwrap();
+    symlink(&alternate, &guest).unwrap();
+    let result=s.plan();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
