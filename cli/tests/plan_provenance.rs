@@ -278,3 +278,30 @@ fn concurrent_worktree_mutations_never_emit_forged_plan() {
     assert!(restored.status.success(), "restored HEAD bytes should pass: {}",
             String::from_utf8_lossy(&restored.stderr));
 }
+
+#[cfg(unix)]
+#[test]
+fn pinned_git_symlink_blob_cannot_be_laundered_as_regular_ir() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::new();
+    let source_digest = digest_local_test_source(&s);
+    let ir = s.root.join("guest/counter.ll");
+    let link_text = "forged-ir-target";
+    fs::remove_file(&ir).unwrap();
+    symlink(link_text, &ir).unwrap();
+    // The provenance and Git object can agree on identical link-target bytes.
+    // A regular worktree file replacing a symlink Git blob must still be denied.
+    let ir_hash = sha256::hex(link_text.as_bytes());
+    let provenance = canonical_v2()
+        .replace(&format!(r#""sourceSha256": "{H64}""#),
+                 &format!(r#""sourceSha256": "{source_digest}""#))
+        .replace(&format!(r#""irSha256": "{H64}""#),
+                 &format!(r#""irSha256": "{ir_hash}""#));
+    s.write(&provenance);
+    fs::remove_file(&ir).unwrap();
+    fs::write(&ir, link_text.as_bytes()).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success(),
+            "committed Git symlink blob was laundered into a regular IR file");
+    assert!(output.stdout.is_empty());
+}
