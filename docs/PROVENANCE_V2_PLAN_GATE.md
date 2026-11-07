@@ -21,6 +21,13 @@ The committed counter/navigation fixtures in `atto-xp-examples` are still
 - Independently recalculate the v2 path-and-byte-bound source-set SHA-256
   from local `.atto` files, and the raw SHA-256 of the checked-in guest
   `guest/<app>.ll`; neither digest is trusted merely because it occurs in JSON.
+- Bind **every** local `.atto` source blob, the IR and provenance manifest to
+  the declared Git `HEAD` tree with `git rev-parse HEAD:<path>` vs
+  `git hash-object`; compare the complete tracked `.atto` source-file set
+  against the local directory. Uncommitted, untracked or deleted source files
+  are never allowed to inherit the old Git tree identity.
+  These are local checks of current bytes, not independent GitHub API
+  authenticity, builder provenance or a race-free filesystem snapshot.
 - Reject symlinked guest directories, non-regular or symlinked provenance / IR files, and oversized inputs
   (4 KiB provenance, 64 MiB IR). These are size/type checks, not a claim of
   race-free file reads under a concurrently hostile local filesystem.
