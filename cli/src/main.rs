@@ -526,6 +526,28 @@ fn new_app(opts: &Opts) -> Res {
     Ok(())
 }
 
+/// Bind a local source/artifact byte stream to the named HEAD tree blob,
+/// not merely to a Git commit printed beside mutable working-copy files.
+fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
+    let relative = path.strip_prefix(repo).map_err(|e| e.to_string())?;
+    let rel = relative.to_str().ok_or("non-UTF8 git path")?.replace('\\', "/");
+    if !vendor_policy::safe_relative_file(&rel) {
+        return Err("unsafe or noncanonical Git tree path".into());
+    }
+    Ok(rel)
+}
+fn require_head_blob(repo: &Path, path: &Path) -> Res {
+    let rel = verified_git_path(repo, path)?;
+    let expected = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("rev-parse").arg(format!("HEAD:{rel}")))?;
+    let actual = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("hash-object").arg("--").arg(path))?;
+    if expected.trim() != actual.trim() {
+        return Err(format!("working file differs from Git HEAD blob: {rel}"));
+    }
+    Ok(())
+}
+
 fn plan(opts: &Opts) -> Res {
     opts.only(&["target", "app"])?;
     let target = match opts.need("target")? {
@@ -558,12 +580,26 @@ fn plan(opts: &Opts) -> Res {
     let provenance = read_text(&provenance_path)?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
+    let app_rel = verified_git_path(repo, &app)?;
+    let tree_list = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["ls-tree", "-r", "--name-only", "HEAD", "--"]).arg(&app_rel))?;
+    let tracked_sources: HashSet<String> = tree_list.lines()
+        .filter(|path| path.ends_with(".atto")).map(str::to_string).collect();
+    let actual_sources: HashSet<String> = sources.iter()
+        .map(|path| verified_git_path(repo, path))
+        .collect::<Result<_,_>>()?;
+    if tracked_sources != actual_sources || actual_sources.is_empty() {
+        return Err("local AttoLang source-set differs from claimed Git tree".into());
+    }
+    for source in &sources { require_head_blob(repo, source)?; }
     let current_source_hash = source_manifest::digest_files(&app, &sources)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
     }
+    require_head_blob(repo, &provenance_path)?;
+    require_head_blob(repo, &ir_path)?;
     let current_ir_hash = sha256::hex(&read(&ir_path)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
