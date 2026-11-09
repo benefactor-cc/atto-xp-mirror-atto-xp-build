@@ -5,6 +5,7 @@ mod vendor_policy;
 mod source_manifest;
 mod secure_reads;
 mod provenance_policy;
+mod input_closure;
 
 use std::collections::HashSet;
 
@@ -199,6 +200,9 @@ fn compile(opts: &Opts) -> Res {
     if strings_src.exists() {
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
+    // Fail closed before handing any bytes to a compiler; the source-set v2
+    // digest below remains unchanged and separate from this closure contract.
+    let closure_before = input_closure::snapshot(&app)?;
     let mut cmd = Command::new(&compiler);
     cmd.arg("--tree-shake");
     for export in GUEST_EXPORTS {
@@ -207,6 +211,10 @@ fn compile(opts: &Opts) -> Res {
     cmd.arg("--target=host").arg(app.join("main.atto"));
     let ir = capture(&mut cmd)?;
     check_guest_ir(&ir)?;
+    let closure_after = input_closure::snapshot(&app)?;
+    if closure_before != closure_after {
+        return Err("AttoLang compiler input closure changed during compilation".into());
+    }
 
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
@@ -222,6 +230,9 @@ fn compile(opts: &Opts) -> Res {
     );
     write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
     write(&out_dir.join(format!("{name}.provenance.json")), provenance.as_bytes())?;
+    // Separate sidecar; never redefine /2 as if it included vendor imports.
+    // A successful lexical inventory is NOT authenticated compiler provenance.
+    write(&out_dir.join(format!("{name}.input-closure.json")), closure_after.as_bytes())?;
     println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
     Ok(())
 }
@@ -581,6 +592,13 @@ fn plan(opts: &Opts) -> Res {
     let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
+    }
+    // A build plan cannot use a stale/replayed local compiler-input inventory.
+    // This is only a local integrity prerequisite, not a signed release gate.
+    let observed_closure = input_closure::snapshot(&app)?;
+    let recorded_closure = read_text(&guest_dir.join(format!("{name}.input-closure.json")))?;
+    if observed_closure != recorded_closure {
+        return Err("build plan compiler input closure mismatch or stale sidecar".into());
     }
     let provenance = read_text(&provenance_path)?;
     let mut sources = Vec::new();

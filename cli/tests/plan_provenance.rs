@@ -34,16 +34,32 @@ impl Sandbox {
             "commit","--allow-empty","-qm","create repo"]).status().unwrap().success());
         Self { root }
     }
+    fn write_sidecar(&self) {
+        // Generate the compiler-input closure sidecar with the same Node
+        // gate the CLI uses, so plan's stale-sidecar check can pass.
+        let lib = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lib/input_closure.mjs"))
+            .unwrap();
+        let program = format!("{lib}\nconst report=inspectInputClosure({{root:process.argv[1],entry:process.argv[2]}});\nprocess.stdout.write(JSON.stringify(report,null,2)+'\\n');\n");
+        let out = Command::new("node").args(["--input-type=module","--eval",&program,"--"])
+            .arg(&self.root).arg("apps/counter/main.atto")
+            .env_remove("NODE_OPTIONS").env_remove("NODE_PATH").output().unwrap();
+        assert!(out.status.success(), "sidecar generation failed: {}",
+            String::from_utf8_lossy(&out.stderr));
+        fs::write(self.root.join("guest/counter.input-closure.json"), &out.stdout).unwrap();
+    }
     fn commit_artifacts(&self) {
         assert!(Command::new("git").current_dir(&self.root)
             .args(["add","apps/counter/main.atto","guest/counter.ll",
-                   "guest/counter.provenance.json"]).status().unwrap().success());
+                   "guest/counter.provenance.json","guest/counter.input-closure.json"])
+            .status().unwrap().success());
         assert!(Command::new("git").current_dir(&self.root).args(["-c",
             "user.name=AttoXP Test","-c","user.email=test@atto-xp.invalid",
             "commit","--allow-empty","-qm","pin fixture bytes"]).status().unwrap().success());
     }
     fn write(&self, contents: &str) {
         fs::write(self.root.join("guest/counter.provenance.json"), contents).unwrap();
+        self.write_sidecar();
         self.commit_artifacts();
     }
     fn plan(&self) -> std::process::Output {
