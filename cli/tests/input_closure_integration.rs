@@ -42,7 +42,7 @@ fn fixture() -> Fixture {
         script.push_str(&format!("define i64 @{name}() {{\n  ret i64 0\n}}\n"));
     }
     script.push_str("IR\n");
-    write(&compiler, script);
+    write(&compiler, script.as_bytes());
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
     Fixture {root, compiler}
 }
