@@ -1,0 +1,134 @@
+//! Exercise the actual axp Rust binary with a fake compiler. HOST ONLY.
+#![cfg(unix)]
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+static NEXT: AtomicU64 = AtomicU64::new(0);
+const EXPORTS: [&str; 10] = [
+    "axp_guest_abi_major", "axp_guest_abi_minor", "axp_guest_init",
+    "axp_guest_update", "axp_guest_node_count", "axp_guest_node_kind",
+    "axp_guest_node_parent", "axp_guest_node_action", "axp_guest_node_text_len",
+    "axp_guest_node_text_byte",
+];
+struct Fixture { root: PathBuf, compiler: PathBuf }
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+}
+fn write(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, bytes).expect("write");
+}
+fn fixture() -> Fixture {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "attoxp-cli-{}-{time}-{}", std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("temp root");
+    write(&root.join("apps/counter/main.atto"),
+        b"import module ui from \"../../vendor/attoxp/ui\";\n");
+    write(&root.join("vendor/attoxp/ui.atto"),
+        b"import module helper from \"./helper\";\n");
+    write(&root.join("vendor/attoxp/helper.atto"), b"define module helper as\nend\n");
+    let compiler = root.join("fake-compiler.sh");
+    let mut script = String::from("#!/bin/sh\nset -e\n");
+    script.push_str("if [ -n \"$AXP_CALLED_MARKER\" ]; then printf called > \"$AXP_CALLED_MARKER\"; fi\n");
+    script.push_str("if [ -n \"$AXP_MUTATE_VENDOR\" ]; then printf '\\n// changed\\n' >> \"$AXP_MUTATE_VENDOR\"; fi\n");
+    script.push_str("cat <<'IR'\n");
+    for name in EXPORTS {
+        script.push_str(&format!("define i64 @{name}() {{\n  ret i64 0\n}}\n"));
+    }
+    script.push_str("IR\n");
+    write(&compiler, script);
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
+    Fixture {root, compiler}
+}
+fn axp(f: &Fixture, mode: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_axp"));
+    c.arg(mode);
+    if mode == "compile" {
+        c.arg(f.root.join("apps/counter")).arg("--out").arg(f.root.join("guest"))
+            .arg("--compiler").arg(&f.compiler);
+    } else {
+        c.arg("--target").arg("android").arg("--app")
+            .arg(f.root.join("apps/counter"));
+    }
+    c.env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
+        .env_remove("AXP_CALLED_MARKER").env_remove("AXP_MUTATE_VENDOR");
+    c
+}
+fn err(result: &Output) -> String { String::from_utf8_lossy(&result.stderr).into_owned() }
+fn compile(f: &Fixture) {
+    let result = axp(f, "compile").output().expect("axp");
+    assert!(result.status.success(), "{}", err(&result));
+}
+fn commit(f: &Fixture) {
+    for args in [
+        vec!["init", "-q"], vec!["config", "user.name", "AttoXP Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["add", "-A"], vec!["commit", "-qm", "test fixture"]
+    ] {
+        let ok = Command::new("git").arg("-C").arg(&f.root)
+            .args(&args).status().expect("git");
+        assert!(ok.success(), "git {args:?}");
+    }
+}
+#[test]
+fn actual_cli_compile_writes_distinct_local_closure_and_v2_provenance() {
+    let f=fixture(); compile(&f);
+    let closure=fs::read_to_string(f.root.join("guest/counter.input-closure.json")).expect("closure");
+    let meta=fs::read_to_string(f.root.join("guest/counter.provenance.json")).expect("meta");
+    assert!(closure.contains("attolang.atto-xp.compiler-input-closure/1"));
+    assert!(closure.contains("LOCAL_UNAUTHENTICATED_NOT_CERTIFIED"));
+    assert!(closure.contains("vendor/attoxp/helper.atto"));
+    assert!(meta.contains("\"sourceHashFormat\": \"atto-xp-source-set-v2\""));
+    assert!(f.root.join("guest/counter.ll").exists());
+}
+#[test]
+fn compiler_transitive_vendor_mutation_denied_before_output() {
+    let f=fixture();
+    let r=axp(&f,"compile").env("AXP_MUTATE_VENDOR",
+        f.root.join("vendor/attoxp/helper.atto")).output().expect("axp");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("closure changed during compilation"), "{}",err(&r));
+    assert!(!f.root.join("guest/counter.ll").exists());
+    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+}
+#[test]
+fn invalid_import_denied_before_fake_compiler_invoked() {
+    let f=fixture();
+    write(&f.root.join("apps/counter/main.atto"),
+        b"import module missing from \"../../vendor/attoxp/missing\";\n");
+    let marker=f.root.join("called");
+    let r=axp(&f,"compile").env("AXP_CALLED_MARKER",&marker).output().expect("axp");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("compiler input closure denied"), "{}",err(&r));
+    assert!(!marker.exists());
+}
+#[test]
+fn actual_cli_plan_rejects_mutated_vendor_dependency() {
+    let f=fixture(); compile(&f); commit(&f);
+    let valid=axp(&f,"plan").output().expect("axp");
+    assert!(valid.status.success(), "{}",err(&valid));
+    write(&f.root.join("vendor/attoxp/helper.atto"),b"define module helper as\n// changed\nend\n");
+    let invalid=axp(&f,"plan").output().expect("axp");
+    assert!(!invalid.status.success());
+    assert!(err(&invalid).contains("closure mismatch"), "{}",err(&invalid));
+}
+#[test]
+fn actual_cli_plan_denies_missing_or_replayed_sidecar() {
+    let f=fixture(); compile(&f); commit(&f);
+    let path=f.root.join("guest/counter.input-closure.json");
+    let saved=fs::read(&path).expect("sidecar");
+    fs::remove_file(&path).expect("remove");
+    assert!(!axp(&f,"plan").status().expect("axp").success());
+    write(&path,b"{}\n");
+    let invalid=axp(&f,"plan").output().expect("axp");
+    assert!(!invalid.status.success());
+    assert!(err(&invalid).contains("closure mismatch"), "{}",err(&invalid));
+    write(&path,saved);
+    assert!(axp(&f,"plan").status().expect("axp").success());
+}
