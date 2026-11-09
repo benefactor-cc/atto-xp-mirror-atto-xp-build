@@ -56,3 +56,22 @@ pub fn snapshot(app: &Path) -> Res<String> {
     }
     Ok(text)
 }
+
+/// Refuse dangerous generator file targets before gen_strings writes any bytes.
+/// This is an early lexical check, not a descriptor-relative atomic read/write.
+pub fn admit_generator(app: &Path) -> Res<()> {
+    let input = app.join("strings.axp");
+    let input_meta = fs::symlink_metadata(&input)
+        .map_err(|e| format!("generator input cannot be inspected: {e}"))?;
+    if !input_meta.file_type().is_file() || input_meta.len() > 1024 * 1024 {
+        return Err("strings.axp must be a bounded regular, non-symlink file".into());
+    }
+    let output = app.join("strings.atto");
+    match fs::symlink_metadata(&output) {
+        Ok(meta) if !meta.file_type().is_file() || meta.len() > 1024 * 1024 =>
+            Err("strings.atto must be a bounded regular, non-symlink file".into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("generator output cannot be inspected: {error}")),
+    }
+}
