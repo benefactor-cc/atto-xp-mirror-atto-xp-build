@@ -1,7 +1,7 @@
 //! Exercise the actual axp Rust binary with a fake compiler. HOST ONLY.
 #![cfg(unix)]
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,4 +131,28 @@ fn actual_cli_plan_denies_missing_or_replayed_sidecar() {
     assert!(err(&invalid).contains("closure mismatch"), "{}",err(&invalid));
     write(&path,saved);
     assert!(axp(&f,"plan").status().expect("axp").success());
+}
+
+#[test]
+fn symlinked_generated_strings_output_cannot_write_outside_app() {
+    let f=fixture();
+    write(&f.root.join("apps/counter/strings.axp"), b"title = \"Hello\"\n");
+    let sentinel=f.root.join("unrelated-file");
+    write(&sentinel, b"DO-NOT-CHANGE");
+    symlink(&sentinel,f.root.join("apps/counter/strings.atto")).expect("symlink");
+    let r=axp(&f,"compile").output().expect("axp");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("strings.atto must be"), "{}",err(&r));
+    assert_eq!(fs::read(&sentinel).expect("sentinel"), b"DO-NOT-CHANGE");
+}
+#[test]
+fn symlinked_generator_input_is_rejected_before_processing() {
+    let f=fixture();
+    let original=f.root.join("outside-generator");
+    write(&original,b"title = \"Injected\"\n");
+    symlink(&original,f.root.join("apps/counter/strings.axp")).expect("symlink");
+    let r=axp(&f,"compile").output().expect("axp");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("strings.axp must be"), "{}",err(&r));
+    assert!(!f.root.join("apps/counter/strings.atto").exists());
 }
