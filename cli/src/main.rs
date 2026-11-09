@@ -198,6 +198,9 @@ fn compile(opts: &Opts) -> Res {
 
     let strings_src = app.join("strings.axp");
     if strings_src.exists() {
+        // Prevent a generated-string symlink from writing outside the app
+        // before the transitive compiler-input closure runs.
+        input_closure::admit_generator(&app)?;
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
     // Fail closed before handing any bytes to a compiler; the source-set v2
