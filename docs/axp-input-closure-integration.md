@@ -6,6 +6,7 @@ This branch stacks on Build PR #16. It preserves the existing `atto-xp-source-se
 
 - `axp compile apps/<app> --out <dir> --compiler <reviewed-compiler-path>` regenerates `strings.atto` and invokes the embedded Node 22-compatible compiler-input inventory **before** the compiler is started. No reachable source may be missing, inaccessible, symlinked or outside the declared repository root.
 - After compiler execution, `axp compile` computes the same inventory again, comparing the full canonical JSON bytes. Changed app, generated-string or transitive vendored input bytes abort artifact publishing.
+- Before generating `strings.atto`, `axp compile` rejects an existing symlink/non-file target and symlinked generator input; this is still subject to concurrent swap races.
 - A successful local compilation writes three files: `<app>.ll`, `<app>.provenance.json` (unchanged /2 schema), and **new** `<app>.input-closure.json` with `attolang.atto-xp.compiler-input-closure/1`. This sidecar expressly retains `LOCAL_UNAUTHENTICATED_NOT_CERTIFIED`.
 - `axp plan` recomputes the current source closure and **refuses** a missing, changed, or stale `guest/<app>.input-closure.json` before emitting a build plan.
 - Only the canonical `apps/<app>/main.atto` repository layout is supported by this gate. Missing Node, incompatible Node, invalid imports, non-UTF8 inputs and invalid path structure fail closed rather than silently skipping verification.
@@ -21,6 +22,7 @@ RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml
 ```
 
 - Source closure and Node-invocation bridge: 26 deterministic tests, including transitive vendor mutation, compiler input changes between pre/postflight, stale generator/sidecar, deleted files and traversal attacks.
+- Seven additional native Rust CLI integration tests are authored at `cli/tests/input_closure_integration.rs`: real `axp` invocation with a **fake, untrusted shell compiler**, its transitive vendor mutation, fail-before-compiler check, plan stale/missing sidecars, and two generated-string symlink denial controls. They require `cargo test` and are **NOT_EXECUTED** without a Rust runner; do not equate these with an official compiler proof.
 - The Node bridge tests execute the **same embedded ESM program** the Rust CLI launches, but do **not** execute the Rust `axp` command itself; this remains mandatory on an authorized Rust toolchain.
 - No PR is mergeable for security evidence purposes merely because a branch was committed. Require exact PR-head and tree, job/run/attempt IDs, assigned runner, real executed steps, and independent review.
 - Source-free runner admission is independently blocked: https://github.com/atto-xp/.github/issues/4
