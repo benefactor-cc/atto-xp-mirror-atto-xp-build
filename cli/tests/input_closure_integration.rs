@@ -132,7 +132,8 @@ fn actual_cli_plan_denies_missing_or_replayed_sidecar() {
     write(&path,b"{}\n");
     let invalid=axp(&f,"plan").output().expect("axp");
     assert!(!invalid.status.success());
-    assert!(err(&invalid).contains("closure mismatch"), "{}",err(&invalid));
+    assert!(err(&invalid).contains("working file differs from Git HEAD blob"), "{}",err(&invalid));
+    assert!(invalid.stdout.is_empty(), "no partial build plan on forged sidecar");
     write(&path,saved);
     assert!(axp(&f,"plan").status().expect("axp").success());
 }
@@ -159,4 +160,32 @@ fn symlinked_generator_input_is_rejected_before_processing() {
     assert!(!r.status.success());
     assert!(err(&r).contains("strings.axp must be"), "{}",err(&r));
     assert!(!f.root.join("apps/counter/strings.atto").exists());
+}
+
+#[test]
+fn tampered_but_well_formed_closure_report_cannot_replace_committed_head_blob() {
+    let f=fixture(); compile(&f); commit(&f);
+    let path=f.root.join("guest/counter.input-closure.json");
+    let original=fs::read_to_string(&path).expect("sidecar");
+    let poisoned=original.replace("LOCAL_UNAUTHENTICATED_NOT_CERTIFIED",
+        "LOCAL_UNAUTHENTICATED_NOT_CERTIFIED_FORGED");
+    write(&path,poisoned.as_bytes());
+    let denied=axp(&f,"plan").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("working file differs from Git HEAD blob"), "{}",err(&denied));
+}
+#[test]
+fn symlinked_closure_sidecar_is_rejected_without_dereference() {
+    let f=fixture(); compile(&f); commit(&f);
+    let path=f.root.join("guest/counter.input-closure.json");
+    let target=f.root.join("external-report.json");
+    fs::copy(&path,&target).expect("copy");
+    fs::remove_file(&path).expect("remove");
+    symlink(&target,&path).expect("symlink");
+    let denied=axp(&f,"plan").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("non-regular or oversized compiler input closure sidecar"),
+        "{}",err(&denied));
 }
