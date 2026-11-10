@@ -34,10 +34,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .build
-          node --test tests/*.test.mjs | tee .build/input-closure.tap
+          node --test tests/input_closure.test.mjs tests/cli_input_closure_bridge.test.mjs | tee .build/input-closure.tap
           grep -Fx '# pass 26' .build/input-closure.tap
           grep -Fx '# fail 0' .build/input-closure.tap
           echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
+      - name: Execute all Node regression suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/*.test.mjs | tee .build/node-regressions.tap
+          grep -Fx '# fail 0' .build/node-regressions.tap
       - name: Rust CLI unit and adversarial integration tests
         shell: bash
         run: |
