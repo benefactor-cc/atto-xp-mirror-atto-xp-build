@@ -296,4 +296,81 @@ mod tests {
         assert!(require_complete(&f.0,"counter").is_err());
         assert!(publish(&f.0,"counter",b"x",b"y",b"z").is_err());
     }
+    #[test]
+    fn two_compilers_cannot_hold_the_same_application_lease() {
+        let f=fixture();
+        let first=BuildLease::begin(&f.0,"counter").unwrap();
+        assert!(require_complete(&f.0,"counter").is_err());
+        let denied=BuildLease::begin(&f.0,"counter");
+        assert!(denied.err().unwrap().contains("incomplete artifact publication"));
+        // A failed second begin must never remove a first builder's marker.
+        assert!(f.0.join("counter.incomplete").exists());
+        drop(first);
+        assert!(require_complete(&f.0,"counter").is_ok());
+        let mut retry=BuildLease::begin(&f.0,"counter").unwrap();
+        retry.publish(b"ir",b"meta",b"closure").unwrap();
+        assert!(require_complete(&f.0,"counter").is_ok());
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(),b"ir");
+    }
+
+    #[test]
+    fn prepublication_error_releases_lease_without_touching_previous_generation() {
+        let f=fixture();
+        publish(&f.0,"counter",b"old-ir",b"old-meta",b"old-closure").unwrap();
+        let mut lease=BuildLease::begin(&f.0,"counter").unwrap();
+        assert!(lease.publish(b"",b"metadata",b"closure").is_err());
+        drop(lease);
+        assert!(require_complete(&f.0,"counter").is_ok());
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(),b"old-ir");
+        assert_eq!(fs::read(f.0.join("counter.provenance.json")).unwrap(),b"old-meta");
+        assert_eq!(fs::read(f.0.join("counter.input-closure.json")).unwrap(),b"old-closure");
+    }
+
+    #[test]
+    fn interruption_at_every_publication_boundary_denies_plan() {
+        for phase in 0..=4 {
+            let f=fixture();
+            publish(&f.0,"counter",b"old-ir",b"old-meta",b"old-closure").unwrap();
+            let interrupted=publish_with_fault(&f.0,"counter",
+                b"new-ir",b"new-meta",b"new-closure",phase);
+            assert!(interrupted.unwrap_err().contains("simulated interruption"),
+                    "phase {phase}");
+            assert!(require_complete(&f.0,"counter").is_err(),"phase {phase}");
+            assert!(f.0.join("counter.incomplete").exists(),"phase {phase}");
+            let expected=[
+                if phase>=1 {b"new-ir" as &[u8]} else {b"old-ir"},
+                if phase>=2 {b"new-meta" as &[u8]} else {b"old-meta"},
+                if phase>=3 {b"new-closure" as &[u8]} else {b"old-closure"},
+            ];
+            for (name,want) in [
+                ("counter.ll",expected[0]),
+                ("counter.provenance.json",expected[1]),
+                ("counter.input-closure.json",expected[2]),
+            ] {
+                assert_eq!(fs::read(f.0.join(name)).unwrap(),want,"{name} phase {phase}");
+            }
+            for entry in fs::read_dir(&f.0).unwrap() {
+                let name=entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().contains(".axp-stage-"),
+                    "temporary file leaked after interrupted phase {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_source_destination_symlink_does_not_change_external_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let f=fixture();
+            let external=f.0.join("outside");
+            fs::write(&external,b"unchanged").unwrap();
+            let output=f.0.join("strings.atto");
+            symlink(&external,&output).unwrap();
+            assert!(replace_generated(&output,b"attacker").is_err());
+            assert_eq!(fs::read(external).unwrap(),b"unchanged");
+        }
+    }
+
+
 }
