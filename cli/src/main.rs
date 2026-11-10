@@ -197,6 +197,14 @@ fn compile(opts: &Opts) -> Res {
         .ok_or("app dir has no name")?
         .to_string_lossy()
         .into_owned();
+    let compiler_dir = compiler.parent().ok_or("compiler has no parent")?;
+    let compiler_commit = git_head(compiler_dir)
+        .ok_or("compiler source commit unavailable; refusing unauthenticated metadata")?;
+    if compiler_commit.len() != 40 || !compiler_commit.bytes().all(|b|
+        b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("compiler source commit is not a canonical Git SHA-1".into());
+    }
+    let compiler_binary_sha = sha256::hex(&read(&compiler)?);
 
     let strings_src = app.join("strings.axp");
     if strings_src.exists() {
@@ -218,6 +226,12 @@ fn compile(opts: &Opts) -> Res {
     cmd.arg("--target=host").arg(app.join("main.atto"));
     let ir = capture(&mut cmd)?;
     check_guest_ir(&ir)?;
+    // The bytes used to assert compiler identity must not change while the
+    // compiler runs. These comparisons are local integrity checks only.
+    if git_head(compiler_dir).as_deref() != Some(compiler_commit.as_str()) ||
+        sha256::hex(&read(&compiler)?) != compiler_binary_sha {
+        return Err("compiler binary or source HEAD changed during compilation".into());
+    }
     let closure_after = input_closure::snapshot(&app)?;
     if closure_before != closure_after {
         return Err("AttoLang compiler input closure changed during compilation".into());
@@ -226,12 +240,11 @@ fn compile(opts: &Opts) -> Res {
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
     let source_sha256 = source_manifest::digest_files(&app, &sources)?;
-    let compiler_dir = compiler.parent().unwrap_or(Path::new("."));
     let provenance = format!(
         "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/2\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-set-v2\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
         json_escape(&name),
-        git_head(compiler_dir).unwrap_or_else(|| "unknown".into()),
-        sha256::hex(&read(&compiler)?),
+        compiler_commit,
+        compiler_binary_sha,
         source_sha256,
         sha256::hex(ir.as_bytes()),
     );
