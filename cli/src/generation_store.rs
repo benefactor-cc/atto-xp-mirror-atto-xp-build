@@ -274,4 +274,28 @@ mod tests {
         symlink(&elsewhere, dir).unwrap();
         assert!(selected(&f.0, "counter").is_err());
     }
+    #[test]
+    fn abandoned_unselected_stage_never_changes_active_generation() {
+        let f = sandbox();
+        let a = publish(&f.0, "counter", b"old", b"meta", b"closure").unwrap();
+        let previous_pointer = fs::read(&a.pointer).unwrap();
+        let stage = f.0.join("generations/counter/.stage-abandoned");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("counter.ll"), b"unvalidated-new-ir").unwrap();
+        let active = selected(&f.0, "counter").unwrap().unwrap();
+        assert_eq!(active.id, a.id);
+        assert_eq!(fs::read(a.pointer).unwrap(), previous_pointer);
+        assert_eq!(fs::read(active.ir).unwrap(), b"old");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_generation_root_cannot_enable_legacy_downgrade() {
+        use std::os::unix::fs::symlink;
+        let f = sandbox();
+        let outside = f.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, f.0.join("generations")).unwrap();
+        assert!(selected(&f.0, "counter").is_err());
+    }
+
 }
