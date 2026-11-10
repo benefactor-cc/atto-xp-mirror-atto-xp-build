@@ -88,64 +88,130 @@ pub fn require_complete(root: &Path, name: &str) -> Res {
     }
 }
 
-fn publish_with_fault(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
-               closure: &[u8], fail_after_first: bool) -> Res {
-    if !valid_name(name) {
-        return Err("invalid artifact name".into());
+/// Durable, exclusive build-attempt claim acquired BEFORE invoking the compiler.
+/// A contender fails at begin(), not after spending time compiling the same app.
+/// In-process errors before any final-file rename release the claim; a crash
+/// leaves a marker that requires manual inspection/recovery.
+pub struct BuildLease {
+    root: PathBuf,
+    name: String,
+    publishing: bool,
+    completed: bool,
+}
+
+impl BuildLease {
+    pub fn begin(root: &Path, name: &str) -> Res<Self> {
+        if !valid_name(name) {
+            return Err("invalid artifact name".into());
+        }
+        let root = ensure_output_dir(root)?;
+        require_complete(&root, name)?;
+        let barrier = root.join(format!("{name}.incomplete"));
+        // Atomic create_new serializes cooperating compilers per app.
+        // Do NOT delete another process's pre-existing marker.
+        let mut marker = OpenOptions::new().write(true).create_new(true).open(&barrier)
+            .map_err(|e| format!("active or incomplete compilation; build lease denied: {e}"))?;
+        marker.write_all(b"ATTOXP_COMPILATION_INCOMPLETE\n")
+            .and_then(|_| marker.sync_all())
+            .map_err(|e| format!("durable compilation marker failed: {e}"))?;
+        drop(marker);
+        // A sync error leaves the marker behind, conservatively denying plan.
+        sync_dir(&root)?;
+        Ok(Self {
+            root,
+            name: name.to_string(),
+            publishing: false,
+            completed: false,
+        })
     }
-    if ir.is_empty() || ir.len() > 64 * 1024 * 1024 ||
-       provenance.is_empty() || provenance.len() > 4096 ||
-       closure.is_empty() || closure.len() > 4 * 1024 * 1024 {
-        return Err("empty or oversized artifact payload".into());
+
+    pub fn publish(&mut self, ir: &[u8], provenance: &[u8], closure: &[u8]) -> Res {
+        self.publish_with_fault(ir, provenance, closure, None)
     }
-    let root = ensure_output_dir(root)?;
-    require_complete(&root, name)?;
 
-    let destination = [
-        root.join(format!("{name}.ll")),
-        root.join(format!("{name}.provenance.json")),
-        root.join(format!("{name}.input-closure.json")),
-    ];
-    for path in &destination { check_regular_or_missing(path)?; }
+    // Fault phase 0: after durable marker; 1..=3: after each rename;
+    // 4: after directory sync before marker removal. None: ordinary use.
+    // Production always passes None; fault phases are only used in tests.
+    fn publish_with_fault(&mut self, ir: &[u8], provenance: &[u8],
+                          closure: &[u8], fault_phase: Option<usize>) -> Res {
+        if self.completed || self.publishing {
+            return Err("build lease has already entered artifact publication".into());
+        }
+        if ir.is_empty() || ir.len() > 64 * 1024 * 1024 ||
+           provenance.is_empty() || provenance.len() > 4096 ||
+           closure.is_empty() || closure.len() > 4 * 1024 * 1024 {
+            return Err("empty or oversized artifact payload".into());
+        }
 
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("artifact clock: {e}"))?.as_nanos();
-    let mut stages = Staging { names: Vec::new() };
-    let pending = [
-        stage(&root, name, "ir", ir, nonce, 0, &mut stages)?,
-        stage(&root, name, "provenance", provenance, nonce, 1, &mut stages)?,
-        stage(&root, name, "closure", closure, nonce, 2, &mut stages)?,
-    ];
-    let barrier = root.join(format!("{name}.incomplete"));
-    let mut marker = OpenOptions::new().write(true).create_new(true).open(&barrier)
-        .map_err(|e| format!("artifact publication lock exists or cannot be created: {e}"))?;
-    marker.write_all(b"ATTOXP_PUBLICATION_INCOMPLETE\n")
-        .and_then(|_| marker.sync_all())
-        .map_err(|e| format!("durable publication marker failed: {e}"))?;
-    marker.sync_all().map_err(|e| format!("durable publication marker failed: {e}"))?;
-    drop(marker);
-    sync_dir(&root)?;
+        let name = &self.name;
+        let root = &self.root;
+        let destination = [
+            root.join(format!("{name}.ll")),
+            root.join(format!("{name}.provenance.json")),
+            root.join(format!("{name}.input-closure.json")),
+        ];
+        for path in &destination {
+            check_regular_or_missing(path)?;
+        }
 
-    // Once the marker exists, NEVER erase it on an error. A failed rename,
-    // crash, or power loss must fail the subsequent plan until manual audit.
-    for (index, (src, dst)) in pending.iter().zip(&destination).enumerate() {
-        check_regular_or_missing(dst)?;
-        fs::rename(src, dst).map_err(|e|
-            format!("artifact rename failed; incomplete marker retained: {e}"))?;
-        if fail_after_first && index == 0 {
-            return Err("simulated interruption after first file rename".into());
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("artifact clock: {e}"))?.as_nanos();
+        let mut stages = Staging { names: Vec::new() };
+        let pending = [
+            stage(root, name, "ir", ir, nonce, 0, &mut stages)?,
+            stage(root, name, "provenance", provenance, nonce, 1, &mut stages)?,
+            stage(root, name, "closure", closure, nonce, 2, &mut stages)?,
+        ];
+
+        // After this point, any error must retain .incomplete, even if the
+        // first final-file rename never happened: recovery is explicit.
+        self.publishing = true;
+        if fault_phase == Some(0) {
+            return Err("simulated interruption after durable lease".into());
+        }
+        for (index, (src, dst)) in pending.iter().zip(&destination).enumerate() {
+            check_regular_or_missing(dst)?;
+            fs::rename(src, dst).map_err(|e|
+                format!("artifact rename failed; incomplete marker retained: {e}"))?;
+            if fault_phase == Some(index + 1) {
+                return Err(format!("simulated interruption after rename {}", index + 1));
+            }
+        }
+        sync_dir(root)?;
+        if fault_phase == Some(4) {
+            return Err("simulated interruption after artifact directory sync".into());
+        }
+        let barrier = root.join(format!("{name}.incomplete"));
+        fs::remove_file(&barrier)
+            .map_err(|e| format!("cannot finalize artifact publication: {e}"))?;
+        // The absence of the marker must be durable before returning success.
+        sync_dir(root)?;
+        self.completed = true;
+        Ok(())
+    }
+}
+impl Drop for BuildLease {
+    fn drop(&mut self) {
+        if !self.completed && !self.publishing {
+            // Only early, in-process failures can safely revert a lease. A
+            // crash always retains the marker; never clean it on a retry.
+            let marker = self.root.join(format!("{}.incomplete", self.name));
+            let _ = fs::remove_file(marker);
+            let _ = sync_dir(&self.root);
         }
     }
-    sync_dir(&root)?;
-    fs::remove_file(&barrier)
-        .map_err(|e| format!("cannot finalize artifact publication: {e}"))?;
-    sync_dir(&root)?;
-    Ok(())
 }
 
 pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
                closure: &[u8]) -> Res {
-    publish_with_fault(root, name, ir, provenance, closure, false)
+    let mut lease = BuildLease::begin(root, name)?;
+    lease.publish(ir, provenance, closure)
+}
+#[cfg(test)]
+fn publish_with_fault(root: &Path, name: &str, ir: &[u8],
+                      provenance: &[u8], closure: &[u8], phase: usize) -> Res {
+    let mut lease = BuildLease::begin(root, name)?;
+    lease.publish_with_fault(ir, provenance, closure, Some(phase))
 }
 
 /// Write a single generated source through a same-directory create_new+rename
@@ -201,7 +267,7 @@ mod tests {
     fn interrupted_partial_rename_leaves_durable_plan_denial() {
         let f=fixture();
         publish(&f.0,"counter",b"old",b"old-metadata",b"old-closure").unwrap();
-        let failed=publish_with_fault(&f.0,"counter",b"new",b"new-metadata",b"new-closure",true);
+        let failed=publish_with_fault(&f.0,"counter",b"new",b"new-metadata",b"new-closure",1);
         assert!(failed.unwrap_err().contains("simulated interruption"));
         assert!(require_complete(&f.0,"counter").is_err());
         assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(), b"new");
