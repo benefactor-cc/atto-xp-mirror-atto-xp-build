@@ -125,6 +125,7 @@ impl BuildLease {
         })
     }
 
+    #[cfg(test)]
     pub fn publish(&mut self, ir: &[u8], provenance: &[u8], closure: &[u8]) -> Res {
         self.publish_with_fault(ir, provenance, closure, None)
     }
@@ -153,6 +154,7 @@ impl BuildLease {
     // Fault phase 0: after durable marker; 1..=3: after each rename;
     // 4: after directory sync before marker removal. None: ordinary use.
     // Production always passes None; fault phases are only used in tests.
+    #[cfg(test)]
     fn publish_with_fault(&mut self, ir: &[u8], provenance: &[u8],
                           closure: &[u8], fault_phase: Option<usize>) -> Res {
         if self.completed || self.publishing {
