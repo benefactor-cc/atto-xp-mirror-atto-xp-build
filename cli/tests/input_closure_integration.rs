@@ -38,6 +38,7 @@ fn fixture() -> Fixture {
     script.push_str("if [ -n \"$AXP_CALLED_MARKER\" ]; then printf called > \"$AXP_CALLED_MARKER\"; fi\n");
     script.push_str("if [ -n \"$AXP_MUTATE_VENDOR\" ]; then printf '\\n// changed\\n' >> \"$AXP_MUTATE_VENDOR\"; fi\n");
     script.push_str("if [ -n \"$AXP_FAIL_COMPILER\" ]; then exit 23; fi\n");
+    script.push_str("if [ -n \"$AXP_MUTATE_COMPILER\" ]; then printf '\\n# modified binary\\n' >> \"$0\"; fi\n");
     script.push_str("cat <<'IR'\n");
     for name in EXPORTS {
         script.push_str(&format!("define i64 @{name}() {{\n  ret i64 0\n}}\n"));
@@ -63,7 +64,7 @@ fn axp(f: &Fixture, mode: &str) -> Command {
     }
     c.env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
         .env_remove("AXP_CALLED_MARKER").env_remove("AXP_MUTATE_VENDOR")
-        .env_remove("AXP_FAIL_COMPILER");
+        .env_remove("AXP_FAIL_COMPILER").env_remove("AXP_MUTATE_COMPILER");
     c
 }
 fn err(result: &Output) -> String { String::from_utf8_lossy(&result.stderr).into_owned() }
@@ -281,4 +282,29 @@ fn symlinked_guest_ir_destination_cannot_overwrite_external_sentinel() {
     assert!(err(&denied).contains("unsafe artifact destination"),"{}",err(&denied));
     assert_eq!(fs::read(sentinel).expect("sentinel"),b"UNCHANGED");
     assert!(!f.root.join("guest/counter.incomplete").exists());
+}
+
+#[test]
+fn compiler_modifying_itself_during_execution_cannot_mint_provenance() {
+    let f=fixture();
+    let denied=axp(&f,"compile").env("AXP_MUTATE_COMPILER","1")
+        .output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("compiler binary or source HEAD changed"),"{}",err(&denied));
+    assert!(!f.root.join("guest/counter.ll").exists());
+    assert!(!f.root.join("guest/counter.provenance.json").exists());
+    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+}
+#[test]
+fn symlinked_output_root_is_rejected_before_artifact_publication() {
+    let f=fixture();
+    let target=f.root.join("foreign");
+    fs::create_dir_all(&target).expect("mkdir foreign");
+    symlink(&target,f.root.join("guest")).expect("symlink guest");
+    let denied=axp(&f,"compile").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("output root must not be a symlink"),"{}",err(&denied));
+    assert!(!target.join("counter.ll").exists());
+    assert!(!target.join("counter.provenance.json").exists());
+    assert!(!target.join("counter.input-closure.json").exists());
 }
