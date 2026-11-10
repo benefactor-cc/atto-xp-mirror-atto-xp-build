@@ -356,3 +356,61 @@ fn in_flight_compile_lease_blocks_second_compiler_and_build_plan() {
     let after=axp(&f,"plan").output().expect("plan after first compiler");
     assert!(after.status.success(),"{}",err(&after));
 }
+
+
+#[test]
+fn killed_parent_compiler_process_leaves_crash_gate_for_manual_recovery() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let f=fixture();
+    compile(&f);
+    commit(&f);
+    let ready=f.root.join("killed-compiler-ready");
+    let release=f.root.join("release-orphaned-fake-compiler");
+    let mut first=axp(&f,"compile")
+        .env("AXP_READY_FILE",&ready).env("AXP_RELEASE_FILE",&release)
+        .spawn().expect("axp process");
+    let deadline=Instant::now()+Duration::from_secs(10);
+    while !ready.exists() && Instant::now()<deadline {
+        if let Some(code)=first.try_wait().expect("try wait") {
+            panic!("compiler died before kill point: {code}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !ready.exists() {
+        let _=first.kill();
+        let _=first.wait();
+        panic!("fake compiler did not signal ready");
+    }
+    assert!(f.root.join("guest/counter.incomplete").exists());
+    first.kill().expect("kill axp parent");
+    let status=first.wait().expect("reap killed axp parent");
+    assert!(!status.success());
+    // Let the fake shell process finish even though its axp parent was killed.
+    write(&release,b"resume");
+    assert!(f.root.join("guest/counter.incomplete").exists(),
+        "crashed build lease was incorrectly cleaned");
+    let denied=axp(&f,"plan").output().expect("plan");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("incomplete artifact publication"),"{}",err(&denied));
+    let retry=axp(&f,"compile").output().expect("retry");
+    assert!(!retry.status.success());
+    assert!(err(&retry).contains("incomplete artifact publication")
+        || err(&retry).contains("active or incomplete compilation"),"{}",err(&retry));
+}
+
+#[test]
+fn compiler_failure_before_publication_releases_lease_and_retains_old_generation() {
+    let f=fixture(); compile(&f); commit(&f);
+    let ir=f.root.join("guest/counter.ll");
+    let before=fs::read(&ir).expect("previous committed IR");
+    let denied=axp(&f,"compile").env("AXP_FAIL_COMPILER","1")
+        .output().expect("failing compiler");
+    assert!(!denied.status.success());
+    assert!(!f.root.join("guest/counter.incomplete").exists(),
+        "ordinary compiler error should release prepublication lease");
+    assert_eq!(fs::read(&ir).unwrap(),before);
+    let plan=axp(&f,"plan").output().expect("plan");
+    assert!(plan.status.success(),"{}",err(&plan));
+}
