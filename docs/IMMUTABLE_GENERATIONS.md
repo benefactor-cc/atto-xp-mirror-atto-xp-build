@@ -39,7 +39,7 @@ There is **no automatic deletion or garbage collection** of older generations. T
 
 ## Tests and evidence limits
 
-New Rust module tests cover pointer switching, byte-for-byte reuse, deleted/corrupt selector denial, forged IR/manifest, symlinked selector/generation root, and abandoned staging directory behavior. Additional Rust CLI tests cover plan Git-blob pinning, migration downgrade denial, successive builds retaining prior generations, manifest corruption and desktop script handoff.
+New Rust module tests cover pointer switching, byte-for-byte reuse, deleted/corrupt selector denial, forged IR/manifest, symlinked selector/generation root, and abandoned staging directory behavior. Additional Rust CLI tests cover plan Git-blob pinning, migration downgrade denial, successive builds retaining prior generations, manifest corruption, desktop script handoff, rejection of uncommitted generation selectors, and denial of legacy symlinked IR in platform handoff. The consolidated Rust CLI integration file now contains 28 authored tests.
 
 These Rust tests are **authored but not yet compiled or executed in the current local environment** (no `cargo` or `rustc`). The source organization's GitHub Actions runner admission is a separate P0 blocker: [atto-xp/.github issue #4](https://github.com/atto-xp/.github/issues/4). The pre-existing 26-case Node closure suite ran previously on the upstream stack; no new Rust test may be counted as passing from that Node evidence.
 
