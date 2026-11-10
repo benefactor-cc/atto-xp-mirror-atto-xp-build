@@ -6,6 +6,7 @@ mod source_manifest;
 mod input_closure;
 mod secure_reads;
 mod provenance_policy;
+mod artifact_publish;
 
 use std::collections::HashSet;
 
@@ -128,7 +129,7 @@ fn git_dirty(dir: &Path) -> bool {
         .arg(dir)
         .args(["status", "--porcelain"])
         .output()
-        .map(|o| !o.stdout.is_empty())
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
         .unwrap_or(true)
 }
 
@@ -183,6 +184,7 @@ fn compile(opts: &Opts) -> Res {
     opts.only(&["out", "compiler"])?;
     let app = PathBuf::from(opts.positional.first().ok_or("usage: axp compile <app-dir> --out <dir>")?);
     let out_dir = PathBuf::from(opts.need("out")?);
+    reject_git_identity_overrides()?;
     let compiler = opts
         .flag("compiler")
         .map(String::from)
@@ -201,7 +203,9 @@ fn compile(opts: &Opts) -> Res {
         // Prevent a generated-string symlink from writing outside the app
         // before the transitive compiler-input closure runs.
         input_closure::admit_generator(&app)?;
-        gen_strings(&strings_src, &app.join("strings.atto"))?;
+        let entries = strings::parse(&read_text(&strings_src)?)?;
+        artifact_publish::replace_generated(
+            &app.join("strings.atto"), strings::generate(&entries).as_bytes())?;
     }
     // Fail closed before handing any bytes to a compiler; the source-set v2
     // digest below remains unchanged and separate from this closure contract.
@@ -231,11 +235,11 @@ fn compile(opts: &Opts) -> Res {
         source_sha256,
         sha256::hex(ir.as_bytes()),
     );
-    write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
-    write(&out_dir.join(format!("{name}.provenance.json")), provenance.as_bytes())?;
-    // Separate sidecar; never redefine /2 as if it included vendor imports.
-    // A successful lexical inventory is NOT authenticated compiler provenance.
-    write(&out_dir.join(format!("{name}.input-closure.json")), closure_after.as_bytes())?;
+    // No output is touched until the IR, source inventory and provenance are
+    // all validated. The durable .incomplete marker blocks build plans across
+    // partial rename, compiler failure, or process crash.
+    artifact_publish::publish(&out_dir, &name, ir.as_bytes(),
+        provenance.as_bytes(), closure_after.as_bytes())?;
     println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
     Ok(())
 }
@@ -530,6 +534,32 @@ fn new_app(opts: &Opts) -> Res {
     Ok(())
 }
 
+/// Ambient Git plumbing variables can redirect HEAD, index and config to a
+/// different checkout while the caller prints a plausible commit identity.
+fn reject_git_identity_overrides() -> Res {
+    if let Some((name, _)) = std::env::vars_os()
+        .find(|(name, _)| name.to_string_lossy().starts_with("GIT_"))
+    {
+        return Err(format!(
+            "Git identity environment override is forbidden: {}",
+            name.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+fn require_checkout_root(repo: &Path) -> Res {
+    let top = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["rev-parse", "--show-toplevel"]))?;
+    let top = fs::canonicalize(top.trim())
+        .map_err(|e| format!("invalid Git toplevel: {e}"))?;
+    let expected = fs::canonicalize(repo)
+        .map_err(|e| format!("invalid expected checkout: {e}"))?;
+    if top != expected {
+        return Err("Git toplevel differs from expected app repository root".into());
+    }
+    Ok(())
+}
+
 fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     let relative = path.strip_prefix(repo).map_err(|e| e.to_string())?;
     let rel = relative.to_str().ok_or("non-UTF8 git path")?.replace('\\', "/");
@@ -538,13 +568,31 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     }
     Ok(rel)
 }
+/// Bind actual bytes AND Git mode to a regular non-symlink HEAD blob.
+/// A matching Git hash of a symlink target is insufficient release evidence.
 fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
     let rel = verified_git_path(repo, path)?;
+    vendor_policy::reject_symlink_components(repo, &rel)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("committed input is not a regular file: {rel}"));
+    }
     let expected = capture(Command::new("git").arg("-C").arg(repo)
-         .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
+        .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
+    let expected = expected.trim();
+    if expected.len() != 40 || !expected.bytes().all(|b|
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(format!("noncanonical committed Git blob ID: {rel}"));
+    }
+    let tree_entry = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["ls-tree", "-z", "--full-tree"])
+        .arg(pinned_head).arg("--").arg(&rel))?;
+    if tree_entry != format!("100644 blob {expected}\\t{rel}\\0") {
+        return Err(format!("input is not ordinary committed 100644 blob: {rel}"));
+    }
     let actual = capture(Command::new("git").arg("-C").arg(repo)
         .arg("hash-object").arg("--").arg(path))?;
-    if expected.trim() != actual.trim() {
+    if expected != actual.trim() {
         return Err(format!("working file differs from Git HEAD blob: {rel}"));
     }
     Ok(())
@@ -560,6 +608,9 @@ fn plan(opts: &Opts) -> Res {
     let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
     let repo = app.parent().and_then(Path::parent).ok_or("cannot find the app's repo")?;
+    reject_git_identity_overrides()?;
+    require_checkout_root(repo)?;
+    artifact_publish::require_complete(&repo.join("guest"), &name)?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     if commit.len() != 40 || !commit.bytes().all(|b|
             b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
