@@ -438,8 +438,10 @@ fn drive(opts: &Opts, action: Action) -> Res {
         }
     }
     let guest = guest.ok_or("no valid immutable or legacy guest found")?;
-    if !guest.is_file() {
-        return Err("selected guest IR is not a regular file".into());
+    let guest_mode = fs::symlink_metadata(&guest)
+        .map_err(|e| format!("cannot inspect selected guest IR: {e}"))?;
+    if !guest_mode.file_type().is_file() {
+        return Err("selected guest IR must be an ordinary, non-symlink file".into());
     }
     let mut cmd = if target == "windows" {
         let mut c = Command::new("pwsh");
