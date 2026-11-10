@@ -405,7 +405,6 @@ fn drive(opts: &Opts, action: Action) -> Res {
         return Err(format!("{} not found; check --workspace", script.display()));
     }
     let out = app.join(".axp");
-    let mut guest = out.join(format!("{name}.ll"));
     let has_compiler = opts.flag("compiler").is_some() || std::env::var("ATTOXP_COMPILER").is_ok();
     if has_compiler {
         let mut flags = vec![("out".to_string(), out.to_string_lossy().into_owned())];
@@ -413,13 +412,34 @@ fn drive(opts: &Opts, action: Action) -> Res {
             flags.push(("compiler".into(), c.into()));
         }
         compile(&Opts { positional: vec![app.to_string_lossy().into_owned()], flags })?;
-    } else if !guest.exists() {
-        let committed = app
-            .parent()
-            .and_then(Path::parent)
-            .map(|repo| repo.join("guest").join(format!("{name}.ll")))
-            .filter(|p| p.exists());
-        guest = committed.ok_or("no ATTOXP_COMPILER set and no compiled guest found")?;
+    }
+    let mut guest = if out.exists() {
+        generation_store::selected(&out, &name)?
+            .map(|g| g.ir)
+    } else {
+        None
+    };
+    if guest.is_none() && !has_compiler {
+        let repo_guest = app.parent().and_then(Path::parent)
+            .ok_or("cannot resolve the application's repository")?.join("guest");
+        if repo_guest.exists() {
+            guest = generation_store::selected(&repo_guest, &name)?
+                .map(|g| g.ir);
+            // The old committed layout is a separate strict legacy fallback;
+            // a migrated store with a missing pointer is denied by selected().
+            if guest.is_none() {
+                let old = repo_guest.join(format!("{name}.ll"));
+                if old.exists() { guest = Some(old); }
+            }
+        }
+        if guest.is_none() {
+            let old = out.join(format!("{name}.ll"));
+            if old.exists() { guest = Some(old); }
+        }
+    }
+    let guest = guest.ok_or("no valid immutable or legacy guest found")?;
+    if !guest.is_file() {
+        return Err("selected guest IR is not a regular file".into());
     }
     let mut cmd = if target == "windows" {
         let mut c = Command::new("pwsh");
