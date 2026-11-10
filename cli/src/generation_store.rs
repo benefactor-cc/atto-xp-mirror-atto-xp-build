@@ -1,7 +1,9 @@
 //! Immutable content-addressed artifact generations with a single atomic selector.
 //! Local integrity only: no compiler attestation, signing, hostile-root safety,
 //! or cross-platform power-loss durability guarantee.
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -105,7 +107,7 @@ fn validate(root: &Path, app: &str, id: &str) -> Res<Selected> {
     let closure = bounded(&result.closure, MAX_CLOSURE)?;
     let actual_manifest = bounded(&result.manifest, MAX_META)?;
     if digest(app, &ir, &provenance, &closure) != id ||
-       manifest(app, id, &ir, &provenance, &closure).as_bytes() != actual_manifest {
+       manifest(app, id, &ir, &provenance, &closure).as_bytes() != actual_manifest.as_slice() {
         return Err("immutable generation digest or manifest mismatch".into());
     }
     Ok(result)
@@ -123,8 +125,13 @@ pub fn selected(root: &Path, app: &str) -> Res<Option<Selected>> {
     ordinary_dir(root, false)?;
     let pointer = root.join(format!("{app}.current"));
     if !regular_or_absent(&pointer)? {
-        if fs::symlink_metadata(root.join("generations").join(app)).is_ok() {
-            return Err("missing generation pointer: legacy downgrade denied".into());
+        let generations = root.join("generations");
+        if fs::symlink_metadata(&generations).is_ok() {
+            // A symlinked generation root is never a reason to admit legacy.
+            ordinary_dir(&generations, false)?;
+            if fs::symlink_metadata(generations.join(app)).is_ok() {
+                return Err("missing generation pointer: legacy downgrade denied".into());
+            }
         }
         return Ok(None);
     }
