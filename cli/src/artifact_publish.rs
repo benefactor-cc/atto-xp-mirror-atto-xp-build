@@ -202,6 +202,7 @@ impl Drop for BuildLease {
     }
 }
 
+#[cfg(test)]
 pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
                closure: &[u8]) -> Res {
     let mut lease = BuildLease::begin(root, name)?;
@@ -338,9 +339,9 @@ mod tests {
             assert!(require_complete(&f.0,"counter").is_err(),"phase {phase}");
             assert!(f.0.join("counter.incomplete").exists(),"phase {phase}");
             let expected=[
-                if phase>=1 {b"new-ir" as &[u8]} else {b"old-ir"},
-                if phase>=2 {b"new-meta" as &[u8]} else {b"old-meta"},
-                if phase>=3 {b"new-closure" as &[u8]} else {b"old-closure"},
+                if phase>=1 {&b"new-ir"[..]} else {&b"old-ir"[..]},
+                if phase>=2 {&b"new-meta"[..]} else {&b"old-meta"[..]},
+                if phase>=3 {&b"new-closure"[..]} else {&b"old-closure"[..]},
             ];
             for (name,want) in [
                 ("counter.ll",expected[0]),
