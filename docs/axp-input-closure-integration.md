@@ -1,6 +1,6 @@
 # Local compiler-input closure gate in axp (non-promoting)
 
-This branch stacks on Build PR #16. It preserves the existing `atto-xp-source-set-v2` digest exactly as defined. It does **not** silently redefine the v2 digest to include imported vendor files.
+This integration branch stacks on Build PR #17 and reconciles Build PR #13 (itself stacked on #8). It preserves the existing `atto-xp-source-set-v2` digest exactly as defined. It does **not** silently redefine the v2 digest to include imported vendor files.
 
 ## Changed CLI execution
 
@@ -36,3 +36,9 @@ RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml
 5. No official AttoLang LLVM compiler proof, native simulator/emulator, physical device, signed artifact, multi-backend parity or approved cross-org source transfer is established by this branch.
 
 Keep the branch stacked, draft and non-promoting until all required gates actually execute.
+
+## Integrated strict v2 plan guard
+
+The combined `axp plan` requires a canonical /2 provenance record, verifies the artifact and app source blobs against the claimed Git HEAD, **and** requires the local closure sidecar to be a bounded, regular, committed Git blob at that same head. It reruns the lexical closure verifier and compares it byte-for-byte against the sidecar. No `/1` metadata or self-reported sidecar can silently satisfy these guards. Vendored manifest/source reads preserve Build #8's Linux descriptor-relative `openat2` path; other operating systems and output writes remain TOCTOU-limited. Existing positive provenance plan tests now generate and commit matching local sidecars via Node 22. Seven Rust CLI fake-compiler tests set up a source Git repository before compiling so their synthetic provenance uses a canonical Git SHA.
+
+No Rust/Cargo run, exact-head hosted step execution or official AttoLang source-to-guest receipt is claimed merely from committing the integration.

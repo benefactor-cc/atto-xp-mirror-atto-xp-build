@@ -4,6 +4,8 @@ mod strings;
 mod vendor_policy;
 mod source_manifest;
 mod input_closure;
+mod secure_reads;
+mod provenance_policy;
 
 use std::collections::HashSet;
 
@@ -247,7 +249,8 @@ fn vendor(opts: &Opts) -> Res {
     let root = repo.join("vendor/attoxp");
     match mode {
         "check" => {
-            let sums = read_text(&root.join("SHA256SUMS"))?;
+            let sums = String::from_utf8(secure_reads::read_beneath(&root, "SHA256SUMS")?)
+                .map_err(|e| e.to_string())?;
             let mut count = 0;
             let mut seen = HashSet::new();
             for line in sums.lines() {
@@ -270,7 +273,7 @@ fn vendor(opts: &Opts) -> Res {
                 if !canonical_file.is_file() {
                     return Err(format!("vendored entry is not a regular file: {rel}"));
                 }
-                if sha256::hex(&read(&canonical_file)?) != want {
+                if sha256::hex(&secure_reads::read_beneath(&root, rel)?) != want {
                     return Err(format!("vendored file modified: {rel}"));
                 }
                 count += 1;
@@ -281,7 +284,8 @@ fn vendor(opts: &Opts) -> Res {
         }
         "sync" => {
             let workspace = workspace(opts, &repo)?;
-            let manifest = read_text(&root.join("vendor.txt"))?;
+            let manifest = String::from_utf8(secure_reads::read_beneath(&root, "vendor.txt")?)
+                .map_err(|e| e.to_string())?;
             let mut sums = String::new();
             let mut seen_paths = HashSet::new();
             let mut locks: Vec<String> = Vec::new();
@@ -310,7 +314,7 @@ fn vendor(opts: &Opts) -> Res {
                 }
                 vendor_policy::reject_symlink_components(&source_dir, path)?;
                 if !source_file.is_file() { return Err(format!("vendor source not a regular file: {path}")); }
-                let data = read(&source_file)?;
+                let data = secure_reads::read_beneath(&source_dir, path)?;
                 let rel = format!("{source}/{path}");
                 let destination = root.join(&rel);
                 let parent = destination.parent().ok_or("vendor destination has no parent")?;
@@ -526,6 +530,26 @@ fn new_app(opts: &Opts) -> Res {
     Ok(())
 }
 
+fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
+    let relative = path.strip_prefix(repo).map_err(|e| e.to_string())?;
+    let rel = relative.to_str().ok_or("non-UTF8 git path")?.replace('\\', "/");
+    if !vendor_policy::safe_relative_file(&rel) {
+        return Err("unsafe or noncanonical Git tree path".into());
+    }
+    Ok(rel)
+}
+fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
+    let rel = verified_git_path(repo, path)?;
+    let expected = capture(Command::new("git").arg("-C").arg(repo)
+         .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
+    let actual = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("hash-object").arg("--").arg(path))?;
+    if expected.trim() != actual.trim() {
+        return Err(format!("working file differs from Git HEAD blob: {rel}"));
+    }
+    Ok(())
+}
+
 fn plan(opts: &Opts) -> Res {
     opts.only(&["target", "app"])?;
     let target = match opts.need("target")? {
@@ -537,28 +561,71 @@ fn plan(opts: &Opts) -> Res {
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
     let repo = app.parent().and_then(Path::parent).ok_or("cannot find the app's repo")?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
-    let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
+    if commit.len() != 40 || !commit.bytes().all(|b|
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("noncanonical Git SHA-1 source commit".into());
+    }
+    let tree = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("rev-parse").arg(format!("{commit}^{{tree}}")))?;
     let guest_dir = repo.join("guest");
-    // A build plan cannot use a stale/replayed local compiler-input inventory.
-    // This is only a local integrity prerequisite, not a signed release gate.
+    let guest_meta = fs::symlink_metadata(&guest_dir).map_err(|e| e.to_string())?;
+    if !guest_meta.file_type().is_dir() {
+        return Err("guest artifact directory is not an ordinary directory".into());
+    }
+    // Local closure inventory alone is not a committed build identity.
+    // Require a bounded, ordinary sidecar pinned to the SAME claimed Git HEAD.
+    let closure_path = guest_dir.join(format!("{name}.input-closure.json"));
+    let closure_meta = fs::symlink_metadata(&closure_path).map_err(|e| e.to_string())?;
+    if !closure_meta.file_type().is_file() || closure_meta.len() > 4 * 1024 * 1024 {
+        return Err("non-regular or oversized compiler input closure sidecar".into());
+    }
+    require_head_blob(repo, &closure_path, &commit)?;
+    let recorded_closure = read_text(&closure_path)?;
     let observed_closure = input_closure::snapshot(&app)?;
-    let recorded_closure = read_text(&guest_dir.join(format!("{name}.input-closure.json")))?;
-    if observed_closure != recorded_closure {
+    if recorded_closure != observed_closure {
         return Err("build plan compiler input closure mismatch or stale sidecar".into());
     }
-    let provenance = read_text(&guest_dir.join(format!("{name}.provenance.json")))?;
-    let field = |key: &str| -> Res<String> {
-        let tag = format!("\"{key}\": \"");
-        let start = provenance.find(&tag).ok_or(format!("provenance lacks {key}"))? + tag.len();
-        let rest = &provenance[start..];
-        Ok(rest[..rest.find('"').ok_or("bad provenance")?].to_string())
-    };
+    let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
+    let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
+    if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
+        return Err("non-regular or oversized provenance file".into());
+    }
+    let provenance = read_text(&provenance_path)?;
+    let mut sources = Vec::new();
+    atto_files(&app, &mut sources)?;
+    let app_rel = verified_git_path(repo, &app)?;
+    let tree_list = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["ls-tree", "-r", "--name-only"]).arg(&commit)
+        .arg("--").arg(&app_rel))?;
+    let tracked_sources: HashSet<String> = tree_list.lines()
+        .filter(|path| path.ends_with(".atto")).map(str::to_string).collect();
+    let actual_sources: HashSet<String> = sources.iter()
+        .map(|path| verified_git_path(repo, path))
+        .collect::<Result<_,_>>()?;
+    if tracked_sources != actual_sources || actual_sources.is_empty() {
+        return Err("local AttoLang source-set differs from claimed Git tree".into());
+    }
+    for source in &sources { require_head_blob(repo, source, &commit)?; }
+    let current_source_hash = source_manifest::digest_files(&app, &sources)?;
+    let ir_path = guest_dir.join(format!("{name}.ll"));
+    let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
+    if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
+        return Err("non-regular or oversized guest IR".into());
+    }
+    require_head_blob(repo, &provenance_path, &commit)?;
+    require_head_blob(repo, &ir_path, &commit)?;
+    let current_ir_hash = sha256::hex(&read(&ir_path)?);
+    // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
+    // This remains a local build plan: a matching hash does NOT authenticate
+    // the claimed compiler binary/source commit or certify guest execution.
+    let verified = provenance_policy::inspect(
+        &provenance, &name, &current_source_hash, &current_ir_hash)?;
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
-        field("sourceSha256")?,
-        field("compilerSourceCommit")?,
-        field("compilerBinarySha256")?,
+        verified.source_sha256,
+        verified.compiler_source_commit,
+        verified.compiler_binary_sha256,
     );
     Ok(())
 }

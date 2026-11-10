@@ -19,7 +19,12 @@ jobs:
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'ATTOXP_CLI_HEAD=%s\n' "$(git rev-parse HEAD)"
+          printf 'ATTOXP_CLI_TREE=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+          printf 'ATTOXP_CLI_RUN_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"
       - name: Set up Node.js for source-closure negatives
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # pinned v4
         with:
@@ -33,7 +38,11 @@ jobs:
           grep -Fx '# pass 26' .build/input-closure.tap
           grep -Fx '# fail 0' .build/input-closure.tap
           echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
-      - name: Unit tests
-        run: cargo test --manifest-path cli/Cargo.toml
+      - name: Rust CLI unit and adversarial integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path cli/Cargo.toml -- --nocapture
+          echo 'ATTOXP_STRICT_PROVENANCE_CLOSURE_RUST_HOST_ONLY'
       - name: Release build without warnings
         run: RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml

@@ -44,7 +44,11 @@ fn fixture() -> Fixture {
     script.push_str("IR\n");
     write(&compiler, script.as_bytes());
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
-    Fixture {root, compiler}
+    let f=Fixture {root, compiler};
+    // CompilerSourceCommit is canonical only when a real Git HEAD exists.
+    // Commit the fake compiler first; artifacts are committed after compile.
+    commit(&f);
+    f
 }
 fn axp(f: &Fixture, mode: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_axp"));
