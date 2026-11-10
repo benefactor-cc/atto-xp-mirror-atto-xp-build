@@ -426,3 +426,89 @@ fn compiler_failure_before_publication_releases_lease_and_retains_old_generation
     let plan=axp(&f,"plan").output().expect("plan");
     assert!(plan.status.success(),"{}",err(&plan));
 }
+
+
+#[test]
+fn immutable_generation_manifest_and_pointer_are_committed_before_plan() {
+    let f=fixture(); compile(&f);
+    let pointer=fs::read_to_string(f.root.join("guest/counter.current")).expect("pointer");
+    assert!(pointer.starts_with("atto-xp-generation-v1\n"));
+    let manifest=fs::read_to_string(active_file(&f,"manifest.json")).expect("manifest");
+    assert!(manifest.contains("attolang.atto-xp.immutable-generation/1"));
+    assert!(manifest.contains("generationSha256"));
+    assert!(manifest.contains("irSha256"));
+    commit(&f);
+    let plan=axp(&f,"plan").output().expect("axp plan");
+    assert!(plan.status.success(),"{}",err(&plan));
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("attolang.atto-xp.build-plan/1"));
+}
+
+#[test]
+fn successive_builds_switch_one_pointer_and_preserve_old_generation() {
+    let f=fixture();
+    compile(&f);
+    let original=active_file(&f,"counter.ll");
+    let original_bytes=fs::read(&original).unwrap();
+    let original_meta=active_file(&f,"counter.provenance.json");
+    let original_manifest=active_file(&f,"manifest.json");
+    write(&f.root.join("vendor/attoxp/helper.atto"),
+        b"define module helper as\n// changed vendor dependency\nend\n");
+    compile(&f);
+    let current=active_file(&f,"counter.ll");
+    assert_ne!(current,original,"transitive source change must change generation");
+    assert_eq!(fs::read(&original).unwrap(),original_bytes);
+    assert!(original_meta.exists());
+    assert!(original_manifest.exists());
+    assert!(current.exists());
+    commit(&f);
+    let accepted=axp(&f,"plan").output().unwrap();
+    assert!(accepted.status.success(),"{}",err(&accepted));
+}
+
+#[test]
+fn missing_pointer_after_migration_cannot_reopen_legacy_build_plan() {
+    let f=fixture(); compile(&f); commit(&f);
+    let pointer=f.root.join("guest/counter.current");
+    let original=fs::read(&pointer).unwrap();
+    fs::remove_file(&pointer).unwrap();
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("legacy downgrade denied"),"{}",err(&denied));
+    write(&pointer,&original);
+    let recovered=axp(&f,"plan").output().unwrap();
+    assert!(recovered.status.success(),"{}",err(&recovered));
+}
+#[test]
+fn modified_generation_manifest_or_pointer_never_mints_plan() {
+    let f=fixture(); compile(&f); commit(&f);
+    let pointer=f.root.join("guest/counter.current");
+    let original=fs::read(&pointer).unwrap();
+    write(&pointer,b"atto-xp-generation-v1\n0000000000000000000000000000000000000000000000000000000000000000\n");
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    write(&pointer,&original);
+    let manifest=active_file(&f,"manifest.json");
+    write(&manifest,b"{}\n");
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("digest or manifest mismatch"),"{}",err(&denied));
+}
+#[test]
+fn platform_build_receives_selected_generation_not_stale_flat_ll() {
+    let f=fixture(); compile(&f); commit(&f);
+    let script=f.root.join("atto-xp-desktop/scripts/build-unix.sh");
+    write(&script, b"#!/bin/sh\nset -eu\nprintf '%s' \"$AXP_GUEST_LL\" > \"$AXP_TEST_CAPTURE\"\ntest -s \"$AXP_GUEST_LL\"\n");
+    let capture=f.root.join("platform-selected-guest");
+    let output=Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args(["build","--target","linux","--app"])
+        .arg(f.root.join("apps/counter"))
+        .args(["--workspace"]).arg(&f.root)
+        .env_remove("ATTOXP_COMPILER").env("AXP_TEST_CAPTURE",&capture)
+        .output().expect("axp platform smoke");
+    assert!(output.status.success(),"{}",err(&output));
+    let resolved=fs::read_to_string(capture).unwrap();
+    assert_eq!(resolved,active_file(&f,"counter.ll").to_string_lossy());
+}
