@@ -587,7 +587,7 @@ fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
     let tree_entry = capture(Command::new("git").arg("-C").arg(repo)
         .args(["ls-tree", "-z", "--full-tree"])
         .arg(pinned_head).arg("--").arg(&rel))?;
-    if tree_entry != format!("100644 blob {expected}\\t{rel}\\0") {
+    if tree_entry != format!("100644 blob {expected}\t{rel}\0") {
         return Err(format!("input is not ordinary committed 100644 blob: {rel}"));
     }
     let actual = capture(Command::new("git").arg("-C").arg(repo)
