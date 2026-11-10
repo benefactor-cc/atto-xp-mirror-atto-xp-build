@@ -205,6 +205,9 @@ fn compile(opts: &Opts) -> Res {
         return Err("compiler source commit is not a canonical Git SHA-1".into());
     }
     let compiler_binary_sha = sha256::hex(&read(&compiler)?);
+    // Claim the per-app output generation BEFORE source generation or compiler
+    // invocation; concurrent compilers cannot race to overwrite the same guest.
+    let mut build_lease = artifact_publish::BuildLease::begin(&out_dir, &name)?;
 
     let strings_src = app.join("strings.axp");
     if strings_src.exists() {
@@ -251,7 +254,7 @@ fn compile(opts: &Opts) -> Res {
     // No output is touched until the IR, source inventory and provenance are
     // all validated. The durable .incomplete marker blocks build plans across
     // partial rename, compiler failure, or process crash.
-    artifact_publish::publish(&out_dir, &name, ir.as_bytes(),
+    build_lease.publish(ir.as_bytes(),
         provenance.as_bytes(), closure_after.as_bytes())?;
     println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
     Ok(())
@@ -684,6 +687,9 @@ fn plan(opts: &Opts) -> Res {
     // the claimed compiler binary/source commit or certify guest execution.
     let verified = provenance_policy::inspect(
         &provenance, &name, &current_source_hash, &current_ir_hash)?;
+    // Revalidate the transaction gate immediately before plan emission. This
+    // narrows (but does not eliminate) uncontrolled filesystem races.
+    artifact_publish::require_complete(&guest_dir, &name)?;
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
