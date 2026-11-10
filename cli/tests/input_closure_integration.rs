@@ -512,3 +512,37 @@ fn platform_build_receives_selected_generation_not_stale_flat_ll() {
     let resolved=fs::read_to_string(capture).unwrap();
     assert_eq!(resolved,active_file(&f,"counter.ll").to_string_lossy());
 }
+
+
+#[test]
+fn uncommitted_generation_pointer_cannot_claim_git_head_in_plan() {
+    let f=fixture(); compile(&f);
+    let uncommitted=axp(&f,"plan").output().expect("plan");
+    assert!(!uncommitted.status.success());
+    assert!(uncommitted.stdout.is_empty());
+    commit(&f);
+    let committed=axp(&f,"plan").output().expect("plan after commit");
+    assert!(committed.status.success(),"{}",err(&committed));
+}
+
+#[test]
+fn legacy_platform_handoff_rejects_ir_symlink_to_external_file() {
+    let f=fixture();
+    let sentinel=f.root.join("external-ir");
+    write(&sentinel,b"define i64 @axp_guest_init() { ret i64 0 }\n");
+    let old=f.root.join("guest/counter.ll");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    symlink(&sentinel,&old).unwrap();
+    let script=f.root.join("atto-xp-desktop/scripts/build-unix.sh");
+    let invoked=f.root.join("script-was-invoked");
+    write(&script,b"#!/bin/sh\nprintf invoked > \"$AXP_TEST_CAPTURE\"\n");
+    let result=Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args(["build","--target","linux","--app"])
+        .arg(f.root.join("apps/counter"))
+        .arg("--workspace").arg(&f.root)
+        .env_remove("ATTOXP_COMPILER").env("AXP_TEST_CAPTURE",&invoked)
+        .output().expect("platform attempt");
+    assert!(!result.status.success());
+    assert!(err(&result).contains("ordinary, non-symlink file"),"{}",err(&result));
+    assert!(!invoked.exists(),"platform script received unverified symlinked IR");
+}
