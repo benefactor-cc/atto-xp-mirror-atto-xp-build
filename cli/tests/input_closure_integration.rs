@@ -146,7 +146,7 @@ fn actual_cli_plan_denies_missing_or_replayed_sidecar() {
     write(&path,b"{}\n");
     let invalid=axp(&f,"plan").output().expect("axp");
     assert!(!invalid.status.success());
-    assert!(err(&invalid).contains("working file differs from Git HEAD blob"), "{}",err(&invalid));
+    assert!(err(&invalid).contains("immutable generation digest or manifest mismatch"), "{}",err(&invalid));
     assert!(invalid.stdout.is_empty(), "no partial build plan on forged sidecar");
     write(&path,saved);
     assert!(axp(&f,"plan").status().expect("axp").success());
@@ -187,7 +187,7 @@ fn tampered_but_well_formed_closure_report_cannot_replace_committed_head_blob() 
     let denied=axp(&f,"plan").output().expect("axp");
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
-    assert!(err(&denied).contains("working file differs from Git HEAD blob"), "{}",err(&denied));
+    assert!(err(&denied).contains("immutable generation digest or manifest mismatch"), "{}",err(&denied));
 }
 #[test]
 fn symlinked_closure_sidecar_is_rejected_without_dereference() {
@@ -200,7 +200,7 @@ fn symlinked_closure_sidecar_is_rejected_without_dereference() {
     let denied=axp(&f,"plan").output().expect("axp");
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
-    assert!(err(&denied).contains("non-regular or oversized compiler input closure sidecar"),
+    assert!(err(&denied).contains("unsafe generation file mode"),
         "{}",err(&denied));
 }
 
