@@ -7,6 +7,7 @@ mod input_closure;
 mod secure_reads;
 mod provenance_policy;
 mod artifact_publish;
+mod generation_store;
 
 use std::collections::HashSet;
 
@@ -254,9 +255,10 @@ fn compile(opts: &Opts) -> Res {
     // No output is touched until the IR, source inventory and provenance are
     // all validated. The durable .incomplete marker blocks build plans across
     // partial rename, compiler failure, or process crash.
-    build_lease.publish(ir.as_bytes(),
+    let generation = build_lease.publish_generation(ir.as_bytes(),
         provenance.as_bytes(), closure_after.as_bytes())?;
-    println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
+    println!("axp: compiled {name} -> {} (generation {})",
+        generation.ir.display(), generation.id);
     Ok(())
 }
 
@@ -639,9 +641,18 @@ fn plan(opts: &Opts) -> Res {
     if !guest_meta.file_type().is_dir() {
         return Err("guest artifact directory is not an ordinary directory".into());
     }
+    // Only a selected immutable generation is authoritative for migrated apps.
+    // A missing pointer cannot downgrade to the legacy committed layout.
+    let active = generation_store::selected(&guest_dir, &name)?;
+    if let Some(generation) = &active {
+        require_head_blob(repo, &generation.pointer, &commit)?;
+        require_head_blob(repo, &generation.manifest, &commit)?;
+    }
     // Local closure inventory alone is not a committed build identity.
     // Require a bounded, ordinary sidecar pinned to the SAME claimed Git HEAD.
-    let closure_path = guest_dir.join(format!("{name}.input-closure.json"));
+    let closure_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.input-closure.json")),
+        |generation| generation.closure.clone());
     let closure_meta = fs::symlink_metadata(&closure_path).map_err(|e| e.to_string())?;
     if !closure_meta.file_type().is_file() || closure_meta.len() > 4 * 1024 * 1024 {
         return Err("non-regular or oversized compiler input closure sidecar".into());
@@ -652,7 +663,9 @@ fn plan(opts: &Opts) -> Res {
     if recorded_closure != observed_closure {
         return Err("build plan compiler input closure mismatch or stale sidecar".into());
     }
-    let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
+    let provenance_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.provenance.json")),
+        |generation| generation.provenance.clone());
     let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
@@ -674,7 +687,9 @@ fn plan(opts: &Opts) -> Res {
     }
     for source in &sources { require_head_blob(repo, source, &commit)?; }
     let current_source_hash = source_manifest::digest_files(&app, &sources)?;
-    let ir_path = guest_dir.join(format!("{name}.ll"));
+    let ir_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.ll")),
+        |generation| generation.ir.clone());
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
@@ -690,6 +705,13 @@ fn plan(opts: &Opts) -> Res {
     // Revalidate the transaction gate immediately before plan emission. This
     // narrows (but does not eliminate) uncontrolled filesystem races.
     artifact_publish::require_complete(&guest_dir, &name)?;
+    if let Some(generation) = &active {
+        let current = generation_store::selected(&guest_dir, &name)?
+            .ok_or("active immutable generation disappeared")?;
+        if current.id != generation.id {
+            return Err("immutable generation selection changed during plan verification".into());
+        }
+    }
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
