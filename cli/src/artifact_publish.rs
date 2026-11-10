@@ -129,6 +129,27 @@ impl BuildLease {
         self.publish_with_fault(ir, provenance, closure, None)
     }
 
+    /// Publish one complete immutable artifact generation. The selector is
+    /// switched once, after all four files are fsynced and validated.
+    pub fn publish_generation(&mut self, ir: &[u8], provenance: &[u8],
+                              closure: &[u8]) -> Res<crate::generation_store::Selected> {
+        if self.completed || self.publishing {
+            return Err("build lease cannot publish another artifact generation".into());
+        }
+        // Keep the incomplete marker on ANY publishing failure. Previous
+        // immutable generations stay untouched and their selector may remain
+        // unchanged, but plan admission stays closed until manual inspection.
+        self.publishing = true;
+        let selected = crate::generation_store::publish(
+            &self.root, &self.name, ir, provenance, closure)?;
+        let barrier = self.root.join(format!("{}.incomplete", self.name));
+        fs::remove_file(&barrier)
+            .map_err(|e| format!("finalize immutable generation lease: {e}"))?;
+        sync_dir(&self.root)?;
+        self.completed = true;
+        Ok(selected)
+    }
+
     // Fault phase 0: after durable marker; 1..=3: after each rename;
     // 4: after directory sync before marker removal. None: ordinary use.
     // Production always passes None; fault phases are only used in tests.
