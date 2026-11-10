@@ -88,8 +88,8 @@ pub fn require_complete(root: &Path, name: &str) -> Res {
     }
 }
 
-pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
-               closure: &[u8]) -> Res {
+fn publish_with_fault(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
+               closure: &[u8], fail_after_first: bool) -> Res {
     if !valid_name(name) {
         return Err("invalid artifact name".into());
     }
@@ -122,20 +122,30 @@ pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
     marker.write_all(b"ATTOXP_PUBLICATION_INCOMPLETE\n")
         .and_then(|_| marker.sync_all())
         .map_err(|e| format!("durable publication marker failed: {e}"))?;
+    marker.sync_all().map_err(|e| format!("durable publication marker failed: {e}"))?;
+    drop(marker);
     sync_dir(&root)?;
 
     // Once the marker exists, NEVER erase it on an error. A failed rename,
     // crash, or power loss must fail the subsequent plan until manual audit.
-    for (src, dst) in pending.iter().zip(&destination) {
+    for (index, (src, dst)) in pending.iter().zip(&destination).enumerate() {
         check_regular_or_missing(dst)?;
         fs::rename(src, dst).map_err(|e|
             format!("artifact rename failed; incomplete marker retained: {e}"))?;
+        if fail_after_first && index == 0 {
+            return Err("simulated interruption after first file rename".into());
+        }
     }
     sync_dir(&root)?;
     fs::remove_file(&barrier)
         .map_err(|e| format!("cannot finalize artifact publication: {e}"))?;
     sync_dir(&root)?;
     Ok(())
+}
+
+pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
+               closure: &[u8]) -> Res {
+    publish_with_fault(root, name, ir, provenance, closure, false)
 }
 
 /// Write a single generated source through a same-directory create_new+rename
@@ -157,4 +167,67 @@ pub fn replace_generated(path: &Path, bytes: &[u8]) -> Res {
     check_regular_or_missing(&target)?;
     fs::rename(&staged, &target).map_err(|e| format!("replace generated source: {e}"))?;
     sync_dir(&root)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    fn fixture() -> Fixture {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "axp-artifact-stage-{}-{stamp}-{}", process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Fixture(dir)
+    }
+    #[test]
+    fn successful_publication_clears_barrier_and_is_byte_exact() {
+        let f=fixture();
+        publish(&f.0,"counter",b"ir",b"provenance",b"closure").unwrap();
+        require_complete(&f.0,"counter").unwrap();
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(), b"ir");
+        assert_eq!(fs::read(f.0.join("counter.provenance.json")).unwrap(), b"provenance");
+        assert_eq!(fs::read(f.0.join("counter.input-closure.json")).unwrap(), b"closure");
+    }
+    #[test]
+    fn interrupted_partial_rename_leaves_durable_plan_denial() {
+        let f=fixture();
+        publish(&f.0,"counter",b"old",b"old-metadata",b"old-closure").unwrap();
+        let failed=publish_with_fault(&f.0,"counter",b"new",b"new-metadata",b"new-closure",true);
+        assert!(failed.unwrap_err().contains("simulated interruption"));
+        assert!(require_complete(&f.0,"counter").is_err());
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(), b"new");
+        assert_eq!(fs::read(f.0.join("counter.provenance.json")).unwrap(), b"old-metadata");
+        assert_eq!(fs::read(f.0.join("counter.input-closure.json")).unwrap(), b"old-closure");
+        assert!(publish(&f.0,"counter",b"repeat",b"meta",b"closure").is_err());
+    }
+    #[test]
+    fn existing_symlink_destination_cannot_mutate_external_sentinel() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let f=fixture();
+            let sentinel=f.0.join("sentinel");
+            fs::write(&sentinel,b"unchanged").unwrap();
+            symlink(&sentinel,f.0.join("counter.ll")).unwrap();
+            assert!(publish(&f.0,"counter",b"attacker",b"meta",b"closure").is_err());
+            assert_eq!(fs::read(sentinel).unwrap(),b"unchanged");
+            assert!(fs::symlink_metadata(f.0.join("counter.incomplete")).is_err());
+        }
+    }
+    #[test]
+    fn stale_incomplete_marker_denies_restart() {
+        let f=fixture();
+        fs::write(f.0.join("counter.incomplete"),b"old attempt").unwrap();
+        assert!(require_complete(&f.0,"counter").is_err());
+        assert!(publish(&f.0,"counter",b"x",b"y",b"z").is_err());
+    }
 }
