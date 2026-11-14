@@ -444,16 +444,6 @@ fn drive(opts: &Opts, action: Action) -> Res {
     if origin != "auto" && origin != "compiler" {
         return Err("--guest-origin must be auto or compiler".into());
     }
-    let target = opts.need("target")?;
-    let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
-    let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
-    let workspace = workspace(opts, Path::new("."))?;
-    let (script, _) = platform_script(target, &workspace)?;
-    if !script.exists() {
-        return Err(format!("{} not found; check --workspace", script.display()));
-    }
-    let out = app.join(".axp");
-    let mut guest = out.join(format!("{name}.ll"));
     let has_compiler = opts.flag("compiler").is_some() || std::env::var("ATTOXP_COMPILER").is_ok();
     if origin == "compiler" && (!has_compiler ||
         opts.flag("compiler-sha256").is_none() ||
@@ -464,6 +454,16 @@ fn drive(opts: &Opts, action: Action) -> Res {
                          opts.flag("compiler-source-head").is_some()) {
         return Err("compiler pins require a compiler".into());
     }
+    let target = opts.need("target")?;
+    let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
+    let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
+    let workspace = workspace(opts, Path::new("."))?;
+    let (script, _) = platform_script(target, &workspace)?;
+    if !script.exists() {
+        return Err(format!("{} not found; check --workspace", script.display()));
+    }
+    let out = app.join(".axp");
+    let mut guest = out.join(format!("{name}.ll"));
     if has_compiler {
         let mut flags = vec![("out".to_string(), out.to_string_lossy().into_owned())];
         for key in ["compiler", "compiler-sha256", "compiler-source-head"] {
