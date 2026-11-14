@@ -452,6 +452,17 @@ fn platform_script(target: &str, workspace: &Path) -> Res<(PathBuf, &'static str
     Ok((workspace.join(repo).join(script), plat))
 }
 
+/* The platform receives a checked immutable-by-convention input digest.
+ * Platform-specific build scripts independently check the bytes before and
+ * after native compilation. This does NOT authenticate an external builder. */
+fn pinned_guest_digest(guest: &Path) -> Res<String> {
+    let metadata = fs::symlink_metadata(guest).map_err(|e| e.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("compiled guest IR must be an ordinary non-symlink file".into());
+    }
+    Ok(sha256::hex(&read(guest)?))
+}
+
 /// Compiles the app if a compiler is available, otherwise uses IR already next
 /// to it, then hands off to the platform repo's own script.
 fn drive(opts: &Opts, action: Action) -> Res {
@@ -506,6 +517,14 @@ fn drive(opts: &Opts, action: Action) -> Res {
         c.arg(&script);
         c
     };
+    if origin == "compiler" {
+        cmd.env("AXP_REQUIRE_PINNED_GUEST", "1")
+            .env("AXP_GUEST_LL_SHA256", pinned_guest_digest(&guest)?);
+    } else {
+        // Never inherit stale evidence labels into a development-mode launch.
+        cmd.env_remove("AXP_REQUIRE_PINNED_GUEST")
+            .env_remove("AXP_GUEST_LL_SHA256");
+    }
     cmd.env("AXP_APP_NAME", &name)
         .env("AXP_GUEST_LL", &guest)
         .env("AXP_SMOKE_C", app.join("smoke.c"))
@@ -981,6 +1000,21 @@ mod tests {
         let bad: Vec<String> = ["build", "--target", "linux", "--app", ".",
             "--guest-origin", "stored-ir"].iter().map(|s| s.to_string()).collect();
         assert!(real_main(&bad).unwrap_err().contains("--guest-origin must"));
+    }
+
+    #[test]
+    fn compiled_guest_ir_digest_is_bytes_and_rejects_missing_inputs() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("attoxp-guest-{}-{n}.ll",
+            std::process::id()));
+        std::fs::write(&path, b"define i64 @demo() { ret i64 42 }").unwrap();
+        let a = pinned_guest_digest(&path).unwrap();
+        assert_eq!(a.len(), 64);
+        std::fs::write(&path, b"define i64 @demo() { ret i64 43 }").unwrap();
+        assert_ne!(pinned_guest_digest(&path).unwrap(), a);
+        std::fs::remove_file(&path).unwrap();
+        assert!(pinned_guest_digest(&path).is_err());
     }
 
     #[test]
