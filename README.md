@@ -41,6 +41,35 @@ the Linux CLI contract suite with fixture compiler and platform scripts.
 
 ## Scope
 
+## Compiler-produced guest admission (strict mode)
+
+To run an app as **compiler-backed evidence**, use `--guest-origin compiler`.
+This path **never** uses `guest/*.ll` as a fallback:
+
+```sh
+cargo build --release --manifest-path cli/Cargo.toml
+cli/target/release/axp smoke --target linux \
+  --app ../atto-xp-examples/apps/counter \
+  --workspace .. \
+  --guest-origin compiler \
+  --compiler /absolute/path/to/oreslang-llvmc \
+  --compiler-sha256 <reviewed-64-hex-binary-hash> \
+  --compiler-source-head <reviewed-40-hex-source-commit>
+```
+
+The pinned compiler must be an ordinary non-symlink file inside a Git checkout.
+AttoXP hashes its bytes before and after compilation, compares the Git HEAD,
+checks all ten signed-i64 ABI exports and their arities, and hashes the complete
+recursive `.atto` source graph (including imported UI modules) before and after
+compiler execution. The resulting provenance is schema `/3`, source format
+`atto-xp-source-graph-v3`.
+
+Plain `axp run/build/smoke` retains the existing checked-in-IR development
+fallback; this is explicitly **not compiler-produced guest evidence**. Even
+strict mode is a local, operator-supplied pin check, not a signed builder
+attestation, simulator receipt, or proof of independent review.
+
+
 Pin compiler source/binary, exact source tree and fixture, target artifact digest, native linker results, signing and test steps.
 
 ## First AttoLang source
