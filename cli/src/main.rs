@@ -268,9 +268,9 @@ fn compile(opts: &Opts) -> Res {
             return Err("compiler source Git HEAD missing, invalid or mismatched".into());
         }
     }
-    let name = fs::canonicalize(&app)
-        .map_err(|e| format!("{}: {e}", app.display()))?
-        .file_name()
+    let app = fs::canonicalize(&app)
+        .map_err(|e| format!("{}: {e}", app.display()))?;
+    let name = app.file_name()
         .ok_or("app dir has no name")?
         .to_string_lossy()
         .into_owned();
@@ -279,6 +279,18 @@ fn compile(opts: &Opts) -> Res {
     if strings_src.exists() {
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
+    // Bind the exact recursive .atto source graph before any compilation.
+    // The app convention is <workspace>/apps/<app>; imported vendored modules
+    // must be fingerprinted too, not only sources inside apps/<app>.
+    let source_root = app.parent().and_then(Path::parent)
+        .ok_or("AttoXP app must be in <workspace>/apps/<name>")?;
+    let source_snapshot = || -> Res<String> {
+        let mut initial = Vec::new();
+        atto_files(&app, &mut initial)?;
+        let closed = source_manifest::source_closure(source_root, &initial)?;
+        source_manifest::digest_files(source_root, &closed)
+    };
+    let source_sha256 = source_snapshot()?;
     let mut cmd = Command::new(&compiler);
     cmd.arg("--tree-shake");
     for export in GUEST_EXPORTS {
@@ -287,12 +299,17 @@ fn compile(opts: &Opts) -> Res {
     cmd.arg("--target=host").arg(app.join("main.atto"));
     let ir = capture(&mut cmd)?;
     check_guest_ir(&ir)?;
-
-    let mut sources = Vec::new();
-    atto_files(&app, &mut sources)?;
-    let source_sha256 = source_manifest::digest_files(&app, &sources)?;
+    // Source or compiler swapping while compilation runs must invalidate the
+    // locally asserted provenance. The open/read sequence is not an atomic
+    // sandbox against hostile filesystem writers; see provenance documentation.
+    if source_snapshot()? != source_sha256 {
+        return Err("AttoLang source/import graph changed during compilation".into());
+    }
+    if sha256::hex(&read(&compiler)?) != observed_binary_sha256 {
+        return Err("compiler bytes changed during compilation".into());
+    }
     let provenance = format!(
-        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/2\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-set-v2\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/3\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-graph-v3\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
         json_escape(&name),
         source_head.unwrap_or_else(|| "unknown".into()),
         observed_binary_sha256,
