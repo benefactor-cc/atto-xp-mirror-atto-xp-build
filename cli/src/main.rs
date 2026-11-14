@@ -13,6 +13,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+// Every guest export has the exact portable signed-i64 ABI arity.
+const GUEST_ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
 const GUEST_EXPORTS: [&str; 10] = [
     "axp_guest_abi_major",
     "axp_guest_abi_minor",
@@ -192,17 +194,41 @@ fn is_llvm_intrinsic(declaration: &str) -> bool {
 
 /// Fails closed: the output must be portable, freestanding, and export the full ABI.
 fn check_guest_ir(ir: &str) -> Res {
+    if ir.is_empty() || ir.len() > 20 * 1024 * 1024 {
+        return Err("empty or oversized compiler IR".into());
+    }
     for line in ir.lines() {
-        if line.starts_with("target triple") || line.starts_with("target datalayout") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("target triple") || trimmed.starts_with("target datalayout") {
             return Err(format!("guest IR is target-specific: {line}"));
         }
-        if line.starts_with("declare ") && !is_llvm_intrinsic(line) {
+        if trimmed.starts_with("declare ") && !is_llvm_intrinsic(trimmed) {
             return Err(format!("guest needs a native runtime, which a guest may not: {line}"));
         }
     }
-    for name in GUEST_EXPORTS {
-        if !ir.contains(&format!("define i64 @{name}(")) {
-            return Err(format!("guest does not export {name}"));
+    for (name, arity) in GUEST_EXPORTS.iter().zip(GUEST_ARITIES.iter()) {
+        let needle = format!("define i64 @{name}(");
+        let defs: Vec<&str> = ir.lines().map(str::trim_start)
+            .filter(|line| line.starts_with(&needle)).collect();
+        if defs.len() != 1 {
+            return Err(format!("guest must define {name} exactly once"));
+        }
+        let after_name = defs[0].strip_prefix(&needle)
+            .ok_or("malformed ABI export header")?;
+        let (params, body) = after_name.split_once(')')
+            .ok_or("unterminated ABI export signature")?;
+        if !body.trim().starts_with('{') {
+            return Err(format!("guest export {name} has no function body"));
+        }
+        let arguments: Vec<&str> = if params.trim().is_empty() {
+            vec![]
+        } else {
+            params.split(',').collect()
+        };
+        if arguments.len() != *arity || arguments.iter().any(|p|
+            !p.trim_start().starts_with("i64 %") ||
+            p.trim().len() <= 5) {
+            return Err(format!("guest export {name} has wrong signed-i64 ABI signature"));
         }
     }
     Ok(())
@@ -881,7 +907,11 @@ mod tests {
     use super::*;
 
     fn good_ir() -> String {
-        GUEST_EXPORTS.iter().map(|n| format!("define i64 @{n}() {{\n}}\n")).collect()
+        GUEST_EXPORTS.iter().zip(GUEST_ARITIES.iter()).map(|(n, count)| {
+            let args = (0..*count).map(|i| format!("i64 %arg{i}"))
+                .collect::<Vec<_>>().join(", ");
+            format!("define i64 @{n}({args}) {{\nentry:\n ret i64 0\n}}\n")
+        }).collect()
     }
 
     #[test]
@@ -895,6 +925,15 @@ mod tests {
         assert!(check_guest_ir(&format!("target datalayout = \"e\"\n{}", good_ir())).is_err());
         assert!(check_guest_ir(&format!("declare i64 @ores_string_literal(ptr)\n{}", good_ir())).is_err());
         assert!(check_guest_ir(&good_ir().replace("axp_guest_update", "other")).is_err());
+        assert!(check_guest_ir(&format!("  target triple = \"x\"\n{}", good_ir())).is_err());
+        assert!(check_guest_ir(&good_ir().replace(
+            "define i64 @axp_guest_update(i64 %arg0, i64 %arg1)",
+            "define i64 @axp_guest_update(i64 %arg0)"
+        )).is_err());
+        assert!(check_guest_ir(&format!("{}\ndefine i64 @axp_guest_init() {{}}", good_ir())).is_err());
+        assert!(check_guest_ir(&good_ir().replace(
+            "define i64 @axp_guest_init() {", "; define i64 @axp_guest_init() {"
+        )).is_err());
     }
 
     #[test]
