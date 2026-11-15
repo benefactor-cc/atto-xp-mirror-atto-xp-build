@@ -156,7 +156,22 @@ fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
 }
 
 fn is_llvm_intrinsic(declaration: &str) -> bool {
-    declaration.contains(" @llvm.")
+    // An incidental @llvm. substring in a comment or attribute must never
+    // authorize an unrelated external native symbol.
+    let signature = declaration.split(';').next().unwrap_or("").trim();
+    let Some((prefix, _)) = signature.split_once('(') else {
+        return false;
+    };
+    let mut tokens = prefix.split_whitespace();
+    if tokens.next() != Some("declare") {
+        return false;
+    }
+    let symbol = prefix.split_whitespace().last().unwrap_or("");
+    symbol.strip_prefix("@llvm.").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            && prefix.matches('@').count() == 1
+    })
 }
 
 // The guest ABI consists only of signed 64-bit scalar arguments/results.
@@ -183,7 +198,10 @@ fn check_guest_ir(ir: &str) -> Res {
         }
         if let Some(rest) = code.strip_prefix("define i64 @") {
             if let Some((name, tail)) = rest.split_once('(') {
-                if let Some(index) = GUEST_EXPORTS.iter().position(|e| *e == name) {
+                if name.starts_with("axp_guest_") {
+                    // Reject extra ABI-visible exports, not just missing ones.
+                    let index = GUEST_EXPORTS.iter().position(|e| *e == name)
+                        .ok_or_else(|| format!("unapproved guest ABI export: {name}"))?;
                     let (args, suffix) = tail.split_once(')').ok_or_else(||
                         format!("unclosed guest export signature: {name}"))?;
                     if !suffix.trim_end().ends_with('{') {
@@ -774,6 +792,32 @@ mod tests {
         assert!(check_guest_ir(&format!(
             "    target triple = \"x86_64-unknown-linux-gnu\"\n{good}"
         )).is_err());
+    }
+
+    #[test]
+    fn rejects_unapproved_guest_abi_exports() {
+        let valid = good_ir();
+        for extra in [
+            "define i64 @axp_guest_backdoor() {\n  ret i64 1\n}\n",
+            "define i64 @axp_guest_init_v2() {\n  ret i64 1\n}\n",
+            "  define i64 @axp_guest_debug(i64 %x) {\n  ret i64 %x\n}\n",
+        ] {
+            let forged = format!("{valid}\n{extra}");
+            assert!(check_guest_ir(&forged).is_err(), "accepted unexpected guest export: {extra}");
+        }
+    }
+
+    #[test]
+    fn rejects_incidental_llvm_names_in_external_declaration_comments() {
+        let valid = good_ir();
+        for forgery in [
+            "declare i64 @unapproved_native() ; @llvm.sadd.with.overflow.i64",
+            "declare i64 @unapproved_native(i64) #0 ; @llvm.memcpy.p0.p0.i64",
+            "declare i64 @unapproved_native @llvm.fake(i64)",
+        ] {
+            let forged = format!("{forgery}\n{valid}");
+            assert!(check_guest_ir(&forged).is_err(), "accepted spoofed declaration: {forgery}");
+        }
     }
 
     #[test]
