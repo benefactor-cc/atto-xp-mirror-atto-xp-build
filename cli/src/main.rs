@@ -707,7 +707,10 @@ mod tests {
     use super::*;
 
     fn good_ir() -> String {
-        GUEST_EXPORTS.iter().map(|n| format!("define i64 @{n}() {{\n}}\n")).collect()
+        GUEST_EXPORTS.iter().zip(GUEST_EXPORT_ARITIES).map(|(name, arity)| {
+            let args = (0..arity).map(|i| format!("i64 %a{i}")).collect::<Vec<_>>().join(", ");
+            format!("define i64 @{name}({args}) {{\nentry:\n  ret i64 0\n}}\n")
+        }).collect()
     }
 
     #[test]
@@ -729,6 +732,48 @@ mod tests {
         assert!(check_guest_ir(&checked).is_ok());
         let spoofed = format!("declare i64 @my_llvm_thing(i64)\n{}", good_ir());
         assert!(check_guest_ir(&spoofed).is_err());
+    }
+
+    #[test]
+    fn rejects_comment_only_and_declaration_only_export_spoofs() {
+        let comments = GUEST_EXPORTS.iter()
+            .map(|name| format!("; define i64 @{name}() {{\n"))
+            .collect::<String>();
+        assert!(check_guest_ir(&comments).is_err());
+        let declarations = GUEST_EXPORTS.iter()
+            .map(|name| format!("declare i64 @{name}()\n"))
+            .collect::<String>();
+        assert!(check_guest_ir(&declarations).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_exports_wrong_arity_and_wrong_types() {
+        let good = good_ir();
+        let duplicate = format!("{good}\ndefine i64 @axp_guest_init() {{\n}}\n");
+        assert!(check_guest_ir(&duplicate).is_err());
+        let wrong_arity = good.replace(
+            "define i64 @axp_guest_update(i64 %a0, i64 %a1) {",
+            "define i64 @axp_guest_update(i64 %a0) {");
+        assert!(check_guest_ir(&wrong_arity).is_err());
+        let wrong_type = good.replace(
+            "define i64 @axp_guest_update(i64 %a0, i64 %a1) {",
+            "define i64 @axp_guest_update(i32 %a0, i64 %a1) {");
+        assert!(check_guest_ir(&wrong_type).is_err());
+        let wrong_return = good.replace(
+            "define i64 @axp_guest_init() {",
+            "define i32 @axp_guest_init() {");
+        assert!(check_guest_ir(&wrong_return).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_function_body_and_indented_target_triples() {
+        let good = good_ir();
+        assert!(check_guest_ir(&good.replace(
+            "define i64 @axp_guest_init() {",
+            "define i64 @axp_guest_init()")).is_err());
+        assert!(check_guest_ir(&format!(
+            "    target triple = \"x86_64-unknown-linux-gnu\"\n{good}"
+        )).is_err());
     }
 
     #[test]
