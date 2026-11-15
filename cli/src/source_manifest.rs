@@ -30,13 +30,16 @@ pub fn digest_entries(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
 }
 
 pub fn digest_files(root: &Path, sources: &[PathBuf]) -> Result<String, String> {
+    // source_closure returns canonical paths. macOS, for example, maps /var
+    // to /private/var; compare against the same canonical workspace identity.
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut entries = Vec::new();
     for source in sources {
         let meta = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
         if !meta.is_file() || meta.file_type().is_symlink() {
             return Err(format!("source is not an ordinary file: {}", source.display()));
         }
-        let rel = source.strip_prefix(root).map_err(|e| e.to_string())?;
+        let rel = source.strip_prefix(&root).map_err(|e| e.to_string())?;
         let mut parts = Vec::new();
         for component in rel.components() {
             match component {
@@ -179,6 +182,29 @@ mod tests {
         std::fs::remove_file(&shared).unwrap();
         assert!(source_closure(&root, &[main]).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_symlink_alias_has_same_canonical_source_digest() {
+        use super::{digest_files, source_closure};
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let temp = std::env::temp_dir().join(format!("attoxp-canonical-root-{}-{tick}", std::process::id()));
+        let real = temp.join("workspace");
+        let app = real.join("apps/counter");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.atto"), b"pub fnc answer(): int { return 42; }\n").unwrap();
+        let alias = temp.join("alias");
+        symlink(&real, &alias).unwrap();
+        let initial = [alias.join("apps/counter/main.atto")];
+        let closed = source_closure(&alias, &initial).unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(digest_files(&alias, &closed).unwrap(),
+                   digest_files(&real, &closed).unwrap());
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
