@@ -58,7 +58,17 @@ pub fn digest_files(root: &Path, sources: &[PathBuf]) -> Result<String, String> 
  */
 fn import_literal(line: &str) -> Result<Option<&str>, String> {
     let trimmed = line.split("//").next().unwrap_or("").trim();
-    if !trimmed.starts_with("import ") { return Ok(None); }
+    // A tokenizer can accept tabs or other spacing as an import delimiter.
+    // Reject such near-misses instead of silently omitting an imported module
+    // from the compiler source-graph fingerprint.
+    let starts_import = trimmed.strip_prefix("import")
+        .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace));
+    if !starts_import {
+        if trimmed.contains(" import module ") || trimmed.contains(";import module ") {
+            return Err("embedded import must be on its own canonical line".into());
+        }
+        return Ok(None);
+    }
     let rest = trimmed.strip_prefix("import module ")
         .ok_or("unsupported import declaration")?;
     let (alias, suffix) = rest.split_once(" from ")
@@ -169,6 +179,17 @@ mod tests {
         std::fs::remove_file(&shared).unwrap();
         assert!(source_closure(&root, &[main]).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unusual_import_delimiters_and_embedded_imports_fail_closed() {
+        use super::import_literal;
+        assert!(import_literal("import\tmodule ui from \"./ui\";").is_err());
+        assert!(import_literal("import \tmodule ui from \"./ui\";").is_err());
+        assert!(import_literal("pub fnc m(): int { return 1; } import module ui from \"./ui\";").is_err());
+        assert!(import_literal("pub fnc m(): int { return 1; };import module ui from \"./ui\";").is_err());
+        assert!(import_literal("// import module ignored from \"./ui\";").unwrap().is_none());
+        assert_eq!(import_literal("import module ui from \"./ui\";").unwrap(), Some("./ui"));
     }
 
     #[test]
