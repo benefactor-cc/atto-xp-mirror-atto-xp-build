@@ -159,19 +159,55 @@ fn is_llvm_intrinsic(declaration: &str) -> bool {
     declaration.contains(" @llvm.")
 }
 
-/// Fails closed: the output must be portable, freestanding, and export the full ABI.
+// The guest ABI consists only of signed 64-bit scalar arguments/results.
+// This is a structural admission check, NOT a full LLVM verifier or proof
+// of compiler provenance. Clang/LLVM must still parse and link this IR.
+const GUEST_EXPORT_ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
+
+/// Fails closed: exports must be actual unique definitions, not comments,
+/// forward declarations, wrong signatures, or arbitrary substrings.
 fn check_guest_ir(ir: &str) -> Res {
+    let mut seen = HashSet::new();
     for line in ir.lines() {
-        if line.starts_with("target triple") || line.starts_with("target datalayout") {
-            return Err(format!("guest IR is target-specific: {line}"));
+        let code = line.trim_start();
+        if code.is_empty() || code.starts_with(';') { continue; }
+        if code.starts_with("target triple") || code.starts_with("target datalayout") {
+            return Err(format!("guest IR is target-specific: {code}"));
         }
-        if line.starts_with("declare ") && !is_llvm_intrinsic(line) {
-            return Err(format!("guest needs a native runtime, which a guest may not: {line}"));
+        if code.starts_with("declare ") && !is_llvm_intrinsic(code) {
+            return Err(format!("guest needs a native runtime, which a guest may not: {code}"));
+        }
+        if code.starts_with("define ") && code.contains("@axp_guest_") &&
+            !code.starts_with("define i64 @") {
+            return Err(format!("guest has a non-i64/unsupported export declaration: {code}"));
+        }
+        if let Some(rest) = code.strip_prefix("define i64 @") {
+            if let Some((name, tail)) = rest.split_once('(') {
+                if let Some(index) = GUEST_EXPORTS.iter().position(|e| *e == name) {
+                    let (args, suffix) = tail.split_once(')').ok_or_else(||
+                        format!("unclosed guest export signature: {name}"))?;
+                    if !suffix.trim_end().ends_with('{') {
+                        return Err(format!("guest export is missing a definition body: {name}"));
+                    }
+                    let args: Vec<&str> = if args.trim().is_empty() {
+                        vec![]
+                    } else {
+                        args.split(',').map(str::trim).collect()
+                    };
+                    if args.len() != GUEST_EXPORT_ARITIES[index] ||
+                        args.iter().any(|arg| !arg.starts_with("i64 ") && *arg != "i64") {
+                        return Err(format!("guest export has wrong i64 signature: {name}"));
+                    }
+                    if !seen.insert(name.to_string()) {
+                        return Err(format!("duplicate guest export: {name}"));
+                    }
+                }
+            }
         }
     }
     for name in GUEST_EXPORTS {
-        if !ir.contains(&format!("define i64 @{name}(")) {
-            return Err(format!("guest does not export {name}"));
+        if !seen.contains(name) {
+            return Err(format!("guest does not define {name}"));
         }
     }
     Ok(())
