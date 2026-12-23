@@ -810,7 +810,7 @@ fn plan(opts: &Opts) -> Res {
         remaining -= bytes.len() as u64;
         pinned_sources.push((rel, bytes));
     }
-    let current_source_hash = source_manifest::digest_entries(&pinned_sources)?;
+    let current_source_hash = source_manifest::digest_entries_tagged(&pinned_sources, source_manifest::SOURCE_SET_V2_TAG)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {

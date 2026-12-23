@@ -6,13 +6,20 @@ use std::collections::BTreeSet;
 
 use crate::sha256;
 
+pub const SOURCE_SET_V2_TAG: &[u8] = b"atto-xp-source-set-v2\0";
+pub const SOURCE_GRAPH_V3_TAG: &[u8] = b"atto-xp-source-graph-v3\0";
+
 pub fn digest_entries(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
+    digest_entries_tagged(entries, SOURCE_GRAPH_V3_TAG)
+}
+
+pub fn digest_entries_tagged(entries: &[(String, Vec<u8>)], tag: &[u8]) -> Result<String, String> {
     if entries.is_empty() { return Err("empty AttoLang source manifest".into()); }
     // Sort borrowed entries; do not duplicate the complete source byte set
     // into another Vec just to compute a deterministic manifest digest.
     let mut ordered: Vec<_> = entries.iter().collect();
     ordered.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut payload = b"atto-xp-source-graph-v3\0".to_vec();
+    let mut payload = tag.to_vec();
     payload.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
     let mut prev: Option<&str> = None;
     for (path, content) in &ordered {
