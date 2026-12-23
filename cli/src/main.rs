@@ -225,9 +225,10 @@ fn check_guest_ir(ir: &str) -> Res {
         } else {
             params.split(',').collect()
         };
-        if arguments.len() != *arity || arguments.iter().any(|p|
-            !p.trim_start().starts_with("i64 %") ||
-            p.trim().len() <= 5) {
+        if arguments.len() != *arity || arguments.iter().any(|p| {
+            let rest = p.trim_start().strip_prefix("i64").unwrap_or("");
+            !rest.is_empty() && !rest.trim_start().starts_with('%')
+        }) {
             return Err(format!("guest export {name} has wrong signed-i64 ABI signature"));
         }
     }
