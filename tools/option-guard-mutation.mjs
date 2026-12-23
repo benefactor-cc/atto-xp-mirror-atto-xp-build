@@ -19,7 +19,11 @@ const mutants = [
    expected:'not ok 5 - extra Symbol keys on option records and root arrays reject'},
   {label:'ROOTS_SYMBOL', guard:'Reflect.ownKeys(rootDescriptors)',
    replacement:'Object.keys(rootDescriptors)',
-   expected:'not ok 5 - extra Symbol keys on option records and root arrays reject'}
+   expected:'not ok 5 - extra Symbol keys on option records and root arrays reject'},
+  {label:'REQUEST_PROXY', guard:'types.isProxy(args) ||', replacement:'',
+   expected:'not ok 8 - outer closure-request Proxy is denied before any reflection or get traps'},
+  {label:'REQUEST_SYMBOL', guard:'Reflect.ownKeys(argDescriptors)', replacement:'Object.keys(argDescriptors)',
+   expected:'not ok 10 - top-level request hidden Symbol fields cannot pass own-key admission'}
 ];
 for (const mutant of mutants) {
   assert.equal(original.split(mutant.guard).length, 2,

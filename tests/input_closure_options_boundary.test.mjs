@@ -14,7 +14,7 @@ function fixture(t) {
     root, entry:'apps/counter/main.atto', compilerOptions
   });
   const valid = () => ({backend:'llvm', target:'host', treeShakeRoots:['axp_guest_init']});
-  return {scan, valid};
+  return {scan, valid, root};
 }
 
 test('canonical owned-data compiler options remain local, stable and nonpromoting', t => {
@@ -83,4 +83,32 @@ test('root-array accessors are denied without executing getters', t => {
   Object.defineProperty(opts.treeShakeRoots,0,{get(){reads++;throw Error('root getter');}});
   assert.throws(() => scan(opts),/ATTOXP_INPUT_CLOSURE_DENIED/);
   assert.equal(reads,0);
+});
+
+test('outer closure-request Proxy is denied before any reflection or get traps', t => {
+  const {root} = fixture(t);
+  let traps=0;
+  const request = new Proxy({root,entry:'apps/counter/main.atto'}, {
+    get() {traps++;throw Error('top level get trap');},
+    ownKeys() {traps++;throw Error('top level ownKeys trap');},
+    getPrototypeOf() {traps++;throw Error('top level prototype trap');}
+  });
+  assert.throws(() => inspectInputClosure(request),/ATTOXP_INPUT_CLOSURE_DENIED/);
+  assert.equal(traps,0);
+});
+
+test('top-level request accessors fail before executing a getter', t => {
+  fixture(t);
+  let reads=0;
+  const request={root:'/unused',entry:'apps/counter/main.atto'};
+  Object.defineProperty(request,'root',{get(){reads++;throw Error('request root getter');}});
+  assert.throws(() => inspectInputClosure(request),/ATTOXP_INPUT_CLOSURE_DENIED/);
+  assert.equal(reads,0);
+});
+
+test('top-level request hidden Symbol fields cannot pass own-key admission', t => {
+  const {root}=fixture(t);
+  const request={root,entry:'apps/counter/main.atto'};
+  Object.defineProperty(request,Symbol('extra'),{value:1});
+  assert.throws(() => inspectInputClosure(request),/ATTOXP_INPUT_CLOSURE_DENIED/);
 });
