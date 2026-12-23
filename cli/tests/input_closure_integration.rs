@@ -44,6 +44,17 @@ fn fixture() -> Fixture {
     script.push_str("IR\n");
     write(&compiler, script.as_bytes());
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).expect("chmod");
+    // Provenance records the compiler's Git HEAD; give the fixture a real
+    // commit so compile emits a 40-hex compilerSourceCommit.
+    for args in [
+        vec!["init", "-q"], vec!["config", "user.name", "AttoXP Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["add", "-A"], vec!["commit", "-qm", "fixture sources"]
+    ] {
+        let ok = Command::new("git").arg("-C").arg(&root)
+            .args(&args).status().expect("git");
+        assert!(ok.success(), "git {args:?}");
+    }
     Fixture {root, compiler}
 }
 fn axp(f: &Fixture, mode: &str) -> Command {
