@@ -156,22 +156,76 @@ fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
 }
 
 fn is_llvm_intrinsic(declaration: &str) -> bool {
-    declaration.contains(" @llvm.")
+    // An incidental @llvm. substring in a comment or attribute must never
+    // authorize an unrelated external native symbol.
+    let signature = declaration.split(';').next().unwrap_or("").trim();
+    let Some((prefix, _)) = signature.split_once('(') else {
+        return false;
+    };
+    let mut tokens = prefix.split_whitespace();
+    if tokens.next() != Some("declare") {
+        return false;
+    }
+    let symbol = prefix.split_whitespace().last().unwrap_or("");
+    symbol.strip_prefix("@llvm.").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            && prefix.matches('@').count() == 1
+    })
 }
 
-/// Fails closed: the output must be portable, freestanding, and export the full ABI.
+// The guest ABI consists only of signed 64-bit scalar arguments/results.
+// This is a structural admission check, NOT a full LLVM verifier or proof
+// of compiler provenance. Clang/LLVM must still parse and link this IR.
+const GUEST_EXPORT_ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
+
+/// Fails closed: exports must be actual unique definitions, not comments,
+/// forward declarations, wrong signatures, or arbitrary substrings.
 fn check_guest_ir(ir: &str) -> Res {
+    let mut seen = HashSet::new();
     for line in ir.lines() {
-        if line.starts_with("target triple") || line.starts_with("target datalayout") {
-            return Err(format!("guest IR is target-specific: {line}"));
+        let code = line.trim_start();
+        if code.is_empty() || code.starts_with(';') { continue; }
+        if code.starts_with("target triple") || code.starts_with("target datalayout") {
+            return Err(format!("guest IR is target-specific: {code}"));
         }
-        if line.starts_with("declare ") && !is_llvm_intrinsic(line) {
-            return Err(format!("guest needs a native runtime, which a guest may not: {line}"));
+        if code.starts_with("declare ") && !is_llvm_intrinsic(code) {
+            return Err(format!("guest needs a native runtime, which a guest may not: {code}"));
+        }
+        if code.starts_with("define ") && code.contains("@axp_guest_") &&
+            !code.starts_with("define i64 @") {
+            return Err(format!("guest has a non-i64/unsupported export declaration: {code}"));
+        }
+        if let Some(rest) = code.strip_prefix("define i64 @") {
+            if let Some((name, tail)) = rest.split_once('(') {
+                if name.starts_with("axp_guest_") {
+                    // Reject extra ABI-visible exports, not just missing ones.
+                    let index = GUEST_EXPORTS.iter().position(|e| *e == name)
+                        .ok_or_else(|| format!("unapproved guest ABI export: {name}"))?;
+                    let (args, suffix) = tail.split_once(')').ok_or_else(||
+                        format!("unclosed guest export signature: {name}"))?;
+                    if !suffix.trim_end().ends_with('{') {
+                        return Err(format!("guest export is missing a definition body: {name}"));
+                    }
+                    let args: Vec<&str> = if args.trim().is_empty() {
+                        vec![]
+                    } else {
+                        args.split(',').map(str::trim).collect()
+                    };
+                    if args.len() != GUEST_EXPORT_ARITIES[index] ||
+                        args.iter().any(|arg| !arg.starts_with("i64 ") && *arg != "i64") {
+                        return Err(format!("guest export has wrong i64 signature: {name}"));
+                    }
+                    if !seen.insert(name.to_string()) {
+                        return Err(format!("duplicate guest export: {name}"));
+                    }
+                }
+            }
         }
     }
     for name in GUEST_EXPORTS {
-        if !ir.contains(&format!("define i64 @{name}(")) {
-            return Err(format!("guest does not export {name}"));
+        if !seen.contains(name) {
+            return Err(format!("guest does not define {name}"));
         }
     }
     Ok(())
@@ -671,7 +725,10 @@ mod tests {
     use super::*;
 
     fn good_ir() -> String {
-        GUEST_EXPORTS.iter().map(|n| format!("define i64 @{n}() {{\n}}\n")).collect()
+        GUEST_EXPORTS.iter().zip(GUEST_EXPORT_ARITIES).map(|(name, arity)| {
+            let args = (0..arity).map(|i| format!("i64 %a{i}")).collect::<Vec<_>>().join(", ");
+            format!("define i64 @{name}({args}) {{\nentry:\n  ret i64 0\n}}\n")
+        }).collect()
     }
 
     #[test]
@@ -693,6 +750,74 @@ mod tests {
         assert!(check_guest_ir(&checked).is_ok());
         let spoofed = format!("declare i64 @my_llvm_thing(i64)\n{}", good_ir());
         assert!(check_guest_ir(&spoofed).is_err());
+    }
+
+    #[test]
+    fn rejects_comment_only_and_declaration_only_export_spoofs() {
+        let comments = GUEST_EXPORTS.iter()
+            .map(|name| format!("; define i64 @{name}() {{\n"))
+            .collect::<String>();
+        assert!(check_guest_ir(&comments).is_err());
+        let declarations = GUEST_EXPORTS.iter()
+            .map(|name| format!("declare i64 @{name}()\n"))
+            .collect::<String>();
+        assert!(check_guest_ir(&declarations).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_exports_wrong_arity_and_wrong_types() {
+        let good = good_ir();
+        let duplicate = format!("{good}\ndefine i64 @axp_guest_init() {{\n}}\n");
+        assert!(check_guest_ir(&duplicate).is_err());
+        let wrong_arity = good.replace(
+            "define i64 @axp_guest_update(i64 %a0, i64 %a1) {",
+            "define i64 @axp_guest_update(i64 %a0) {");
+        assert!(check_guest_ir(&wrong_arity).is_err());
+        let wrong_type = good.replace(
+            "define i64 @axp_guest_update(i64 %a0, i64 %a1) {",
+            "define i64 @axp_guest_update(i32 %a0, i64 %a1) {");
+        assert!(check_guest_ir(&wrong_type).is_err());
+        let wrong_return = good.replace(
+            "define i64 @axp_guest_init() {",
+            "define i32 @axp_guest_init() {");
+        assert!(check_guest_ir(&wrong_return).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_function_body_and_indented_target_triples() {
+        let good = good_ir();
+        assert!(check_guest_ir(&good.replace(
+            "define i64 @axp_guest_init() {",
+            "define i64 @axp_guest_init()")).is_err());
+        assert!(check_guest_ir(&format!(
+            "    target triple = \"x86_64-unknown-linux-gnu\"\n{good}"
+        )).is_err());
+    }
+
+    #[test]
+    fn rejects_unapproved_guest_abi_exports() {
+        let valid = good_ir();
+        for extra in [
+            "define i64 @axp_guest_backdoor() {\n  ret i64 1\n}\n",
+            "define i64 @axp_guest_init_v2() {\n  ret i64 1\n}\n",
+            "  define i64 @axp_guest_debug(i64 %x) {\n  ret i64 %x\n}\n",
+        ] {
+            let forged = format!("{valid}\n{extra}");
+            assert!(check_guest_ir(&forged).is_err(), "accepted unexpected guest export: {extra}");
+        }
+    }
+
+    #[test]
+    fn rejects_incidental_llvm_names_in_external_declaration_comments() {
+        let valid = good_ir();
+        for forgery in [
+            "declare i64 @unapproved_native() ; @llvm.sadd.with.overflow.i64",
+            "declare i64 @unapproved_native(i64) #0 ; @llvm.memcpy.p0.p0.i64",
+            "declare i64 @unapproved_native @llvm.fake(i64)",
+        ] {
+            let forged = format!("{forgery}\n{valid}");
+            assert!(check_guest_ir(&forged).is_err(), "accepted spoofed declaration: {forgery}");
+        }
     }
 
     #[test]
